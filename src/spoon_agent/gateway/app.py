@@ -6,15 +6,17 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from spoon_agent import __version__
 from spoon_agent.models.domain import Event, Task
+from spoon_agent.orchestrator.hitl import VALID_ACTIONS, HitlCoordinator
 from spoon_agent.orchestrator.linear import TERMINAL_EVENT_TYPES, LinearTaskRunner
 from spoon_agent.state.base import EventBus, StateStore
 from spoon_agent.state.sqlite import SqliteEventBus, SqliteStateStore
@@ -32,10 +34,19 @@ class TaskCreate(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class HitlDecision(BaseModel):
+    """User resolution of a pending HITL request."""
+
+    request_id: str
+    action: str
+    edited_args: dict[str, Any] | None = None
+
+
 def create_app(
     state: StateStore | None = None,
     bus: EventBus | None = None,
     worker: WorkerRunner | None = None,
+    coordinator: HitlCoordinator | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> FastAPI:
     """Create the local-first spoon-agent HTTP/SSE API application.
@@ -58,8 +69,14 @@ def create_app(
             sqlite_bus = SqliteEventBus(db_path)
             await sqlite_bus.init()
             bus = sqlite_bus
+        if coordinator is None:
+            app.state.coordinator = HitlCoordinator(state, bus)
+        else:
+            app.state.coordinator = coordinator
         if worker is None:
-            app.state.worker = HarnessWorkerAdapter(state)
+            app.state.worker = HarnessWorkerAdapter(
+                state, hitl_handler=app.state.coordinator.request_decision
+            )
         else:
             app.state.worker = worker
         app.state.runner = LinearTaskRunner(state, bus, app.state.worker)
@@ -123,6 +140,42 @@ def create_app(
         await state.request_cancel(task_id)
         await bus.publish(_event(task_id, "task.cancel_requested", {}))
         return {"status": "cancel_requested"}
+
+    @app.post("/api/tasks/{task_id}/hitl")
+    async def submit_hitl_decision(task_id: str, body: HitlDecision) -> dict[str, str]:
+        if await state.get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="task not found")
+        if body.action not in VALID_ACTIONS:
+            raise HTTPException(
+                status_code=422, detail=f"action must be one of {sorted(VALID_ACTIONS)}"
+            )
+        decision: dict[str, Any] = {"action": body.action}
+        if body.edited_args is not None:
+            decision["edited_args"] = body.edited_args
+        if not app.state.coordinator.resolve(body.request_id, decision):
+            raise HTTPException(status_code=404, detail="no pending HITL request with that id")
+        return {"status": "resolved"}
+
+    @app.get("/api/tasks/{task_id}/artifacts")
+    async def list_artifacts(task_id: str) -> list[dict[str, Any]]:
+        if await state.get_task(task_id) is None:
+            raise HTTPException(status_code=404, detail="task not found")
+        artifacts = await state.list_artifacts(task_id)
+        return [json.loads(a.model_dump_json()) for a in artifacts]
+
+    @app.get("/api/tasks/{task_id}/artifacts/{artifact_id}/content")
+    async def artifact_content(task_id: str, artifact_id: str):
+        artifact = await state.get_artifact(artifact_id)
+        if artifact is None or artifact.task_id != task_id:
+            raise HTTPException(status_code=404, detail="artifact not found")
+        task = await state.get_task(task_id)
+        root = Path(task.workspace_dir or ".").resolve() if task else Path(".").resolve()
+        path = Path(artifact.path).resolve()
+        if not path.is_relative_to(root):
+            raise HTTPException(status_code=403, detail="artifact path escapes task workspace")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="artifact file missing on disk")
+        return FileResponse(path, media_type=artifact.mime_type, filename=artifact.name)
 
     @app.get("/api/tasks/{task_id}/events")
     async def task_events(task_id: str, request: Request, after_seq: int = 0) -> StreamingResponse:
