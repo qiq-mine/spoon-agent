@@ -17,4 +17,5 @@ class WorkerRunner(Protocol):
         task: Task,
         step: Step,
         profile: WorkerProfile,
+        context: str = "",
     ) -> AsyncIterator[Event]: ...

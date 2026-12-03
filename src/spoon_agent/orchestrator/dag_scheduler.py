@@ -1,0 +1,207 @@
+"""DAG scheduler: parallel step dispatch with timeout, retry and replan."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+from spoon_agent.config.profiles import DEFAULT_PROFILES, WorkerProfile
+from spoon_agent.models.domain import (
+    Artifact,
+    Event,
+    PlanGraph,
+    Step,
+    StepStatus,
+    Task,
+    TaskStatus,
+)
+from spoon_agent.orchestrator.base import Planner, Verifier
+from spoon_agent.orchestrator.planner import PlanningError
+from spoon_agent.state.base import EventBus, StateStore
+from spoon_agent.worker.runner import WorkerRunner
+
+
+class DAGScheduler:
+    """Executes a PlanGraph, dispatching ready steps concurrently.
+
+    Handles per-step timeout (`step.timeout_seconds`), retry budget
+    (`step.max_retries`), upstream context propagation (result summaries and
+    artifact lists injected into downstream prompts), verification hooks and
+    local re-planning on exhausted failures.
+    """
+
+    def __init__(
+        self,
+        state: StateStore,
+        bus: EventBus,
+        worker: WorkerRunner,
+        planner: Planner | None = None,
+        verifier: Verifier | None = None,
+        profiles: dict[str, WorkerProfile] | None = None,
+        max_concurrency: int = 4,
+    ) -> None:
+        self._state = state
+        self._bus = bus
+        self._worker = worker
+        self._planner = planner
+        self._verifier = verifier
+        self._profiles = profiles or DEFAULT_PROFILES
+        self._semaphore = asyncio.Semaphore(max_concurrency)
+
+    async def _publish(
+        self, task_id: str, event_type: str, payload: dict[str, Any] | None = None,
+        step_id: str | None = None,
+    ) -> Event:
+        return await self._bus.publish(
+            Event(task_id=task_id, step_id=step_id, event_type=event_type, payload=payload or {})
+        )
+
+    async def run(self, task: Task, plan: PlanGraph | None = None) -> TaskStatus:
+        """Run a task to a terminal status, planning first when no plan given."""
+        if plan is None:
+            if self._planner is None:
+                raise PlanningError("no plan provided and no planner configured")
+            task.status = TaskStatus.PLANNING
+            await self._state.save_task(task)
+            await self._publish(task.id, "task.planning", {})
+            plan = await self._planner.plan(task)
+
+        task.status = TaskStatus.RUNNING
+        await self._state.save_task(task)
+        await self._state.save_plan(plan)
+        await self._publish(task.id, "task.started", {"scenario": task.scenario})
+
+        replans_used = 0
+        while True:
+            if await self._state.is_cancelled(task.id):
+                return await self._finish(task, plan, TaskStatus.CANCELLED, "task.cancelled")
+
+            done = {s.id for s in plan.steps if s.status in (StepStatus.COMPLETED, StepStatus.SKIPPED)}
+            if len(done) == len(plan.steps):
+                return await self._finish(task, plan, TaskStatus.COMPLETED, "task.completed")
+
+            ready = plan.ready_steps()
+            if not ready:
+                failed = next((s for s in plan.steps if s.status == StepStatus.FAILED), None)
+                if failed is not None and self._planner is not None and replans_used < 1:
+                    replans_used += 1
+                    await self._publish(
+                        task.id, "task.replanning", {"failed_step": failed.id}, step_id=failed.id
+                    )
+                    try:
+                        plan = await self._planner.replan(task, plan, failed)
+                    except PlanningError as exc:
+                        return await self._finish(
+                            task, plan, TaskStatus.FAILED, "task.failed", {"error": str(exc)}
+                        )
+                    await self._state.save_plan(plan)
+                    continue
+                error = failed.error if failed else "plan stalled: unrunnable steps remain"
+                return await self._finish(
+                    task, plan, TaskStatus.FAILED, "task.failed", {"error": error}
+                )
+
+            results = await asyncio.gather(
+                *(self._run_step_guarded(task, plan, step) for step in ready)
+            )
+            for step in ready:
+                if step.status == StepStatus.FAILED and step.retry_count < step.max_retries:
+                    step.retry_count += 1
+                    step.status = StepStatus.PENDING
+                    step.error = None
+                    await self._publish(
+                        task.id, "step.retrying",
+                        {"retry": step.retry_count, "max": step.max_retries}, step_id=step.id,
+                    )
+            await self._state.save_plan(plan)
+            _ = results
+
+    async def _run_step_guarded(self, task: Task, plan: PlanGraph, step: Step) -> None:
+        async with self._semaphore:
+            await self._run_step(task, plan, step)
+
+    async def _run_step(self, task: Task, plan: PlanGraph, step: Step) -> None:
+        step.status = StepStatus.RUNNING
+        await self._state.save_plan(plan)
+        await self._publish(
+            task.id, "step.started", {"title": step.title, "role": step.worker_role},
+            step_id=step.id,
+        )
+        profile = self._profiles.get(step.worker_role) or self._profiles["coder"]
+        context = await self._build_context(task, plan, step)
+
+        summaries: list[str] = []
+        error: str | None = None
+        try:
+            async with asyncio.timeout(step.timeout_seconds):
+                async for event in self._worker.run_step(task, step, profile, context=context):
+                    await self._bus.publish(event)
+                    if event.event_type == "worker.error":
+                        error = str(event.payload.get("message", json.dumps(event.payload)))
+                    payload = event.payload or {}
+                    if event.event_type in ("step.result", "worker.message"):
+                        text = payload.get("summary") or payload.get("text")
+                        if text:
+                            summaries.append(str(text))
+        except TimeoutError:
+            error = f"step timed out after {step.timeout_seconds}s"
+            await self._publish(task.id, "step.timeout", {"error": error}, step_id=step.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - surfaced as step.failed event
+            error = f"{type(exc).__name__}: {exc}"
+
+        if error is not None:
+            step.status = StepStatus.FAILED
+            step.error = error
+            await self._publish(task.id, "step.failed", {"error": error}, step_id=step.id)
+            return
+
+        step.result_summary = "\n".join(summaries)[-4000:]
+        if self._verifier is not None:
+            artifacts = [
+                a for a in await self._state.list_artifacts(task.id) if a.step_id == step.id
+            ]
+            if not await self._verifier.verify_step(task, step, artifacts):
+                step.status = StepStatus.FAILED
+                step.error = "verification failed"
+                await self._publish(
+                    task.id, "step.failed", {"error": step.error}, step_id=step.id
+                )
+                return
+
+        step.status = StepStatus.COMPLETED
+        await self._publish(
+            task.id, "step.completed", {"title": step.title}, step_id=step.id
+        )
+
+    async def _build_context(self, task: Task, plan: PlanGraph, step: Step) -> str:
+        """Inject upstream result summaries and artifact lists into the prompt."""
+        by_id = {s.id: s for s in plan.steps}
+        artifacts = await self._state.list_artifacts(task.id)
+        parts: list[str] = []
+        for dep_id in step.depends_on:
+            dep = by_id.get(dep_id)
+            if dep is None:
+                continue
+            parts.append(f"[{dep.title}] summary: {dep.result_summary or '(none)'}")
+            dep_artifacts = [a for a in artifacts if a.step_id == dep_id]
+            if dep_artifacts:
+                listing = ", ".join(f"{a.name} ({a.path})" for a in dep_artifacts)
+                parts.append(f"[{dep.title}] artifacts: {listing}")
+        return "\n".join(parts)
+
+    async def _finish(
+        self, task: Task, plan: PlanGraph, status: TaskStatus, event_type: str,
+        payload: dict[str, Any] | None = None,
+    ) -> TaskStatus:
+        if status == TaskStatus.CANCELLED:
+            for step in plan.steps:
+                if step.status in (StepStatus.PENDING, StepStatus.RUNNING, StepStatus.READY):
+                    step.status = StepStatus.SKIPPED
+        task.status = status
+        await self._state.save_plan(plan)
+        await self._state.save_task(task)
+        await self._publish(task.id, event_type, payload or {})
+        return status

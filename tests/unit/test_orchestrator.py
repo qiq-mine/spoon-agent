@@ -1,0 +1,275 @@
+"""Unit tests for LLMPlanner and DAGScheduler."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import defaultdict
+from pathlib import Path
+
+import pytest
+
+from spoon_agent.models.domain import (
+    Event,
+    PlanGraph,
+    Step,
+    StepStatus,
+    Task,
+    TaskStatus,
+)
+from spoon_agent.orchestrator.dag_scheduler import DAGScheduler
+from spoon_agent.orchestrator.planner import LLMPlanner, PlanningError
+from spoon_agent.state.sqlite import SqliteEventBus, SqliteStateStore
+
+
+class ScriptedWorker:
+    """Worker stub with per-step attempt counts, delays and failure scripts."""
+
+    def __init__(self) -> None:
+        self.attempts: dict[str, int] = defaultdict(int)
+        self.contexts: dict[str, str] = {}
+        self.fail_times: dict[str, int] = {}
+        self.delays: dict[str, float] = {}
+        self.order: list[str] = []
+
+    async def run_step(self, task, step, profile, context: str = ""):
+        self.attempts[step.id] += 1
+        self.contexts[step.id] = context
+        self.order.append(step.id)
+        if self.delays.get(step.id):
+            await asyncio.sleep(self.delays[step.id])
+        if self.attempts[step.id] <= self.fail_times.get(step.id, 0):
+            yield Event(
+                task_id=task.id, step_id=step.id, event_type="worker.error",
+                payload={"message": f"boom-{step.id}"},
+            )
+            return
+        yield Event(
+            task_id=task.id, step_id=step.id, event_type="step.result",
+            payload={"summary": f"done-{step.id}"},
+        )
+
+
+@pytest.fixture
+async def deps(tmp_path: Path):
+    state = SqliteStateStore(db_path=tmp_path / "db.sqlite", workspace_root=tmp_path / "ws")
+    bus = SqliteEventBus(db_path=tmp_path / "db.sqlite")
+    await state.init()
+    await bus.init()
+    yield state, bus
+    await state.aclose()
+    await bus.aclose()
+
+
+# -- LLMPlanner ---------------------------------------------------------------
+
+
+async def test_planner_parses_valid_json() -> None:
+    async def llm(prompt: str) -> str:
+        return json.dumps(
+            {
+                "steps": [
+                    {"id": "s1", "title": "research", "goal": "g1", "worker_role": "researcher"},
+                    {"id": "s2", "title": "write", "goal": "g2", "worker_role": "writer",
+                     "depends_on": ["s1"]},
+                ]
+            }
+        )
+
+    plan = await LLMPlanner(llm).plan(Task(id="t1", goal="report"))
+    assert [s.id for s in plan.steps] == ["s1", "s2"]
+    assert plan.steps[1].depends_on == ["s1"]
+
+
+async def test_planner_handles_markdown_fences() -> None:
+    async def llm(prompt: str) -> str:
+        body = json.dumps({"steps": [{"id": "s1", "title": "t", "goal": "g"}]})
+        return f"```json\n{body}\n```"
+
+    plan = await LLMPlanner(llm).plan(Task(id="t1", goal="x"))
+    assert len(plan.steps) == 1
+
+
+async def test_planner_rejects_invalid_output() -> None:
+    async def bad_json(prompt: str) -> str:
+        return "not json at all"
+
+    with pytest.raises(PlanningError):
+        await LLMPlanner(bad_json).plan(Task(id="t1", goal="x"))
+
+    async def cyclic(prompt: str) -> str:
+        return json.dumps({"steps": [
+            {"id": "a", "title": "a", "goal": "a", "depends_on": ["b"]},
+            {"id": "b", "title": "b", "goal": "b", "depends_on": ["a"]},
+        ]})
+
+    with pytest.raises(PlanningError, match="cycle"):
+        await LLMPlanner(cyclic).plan(Task(id="t1", goal="x"))
+
+    async def dangling(prompt: str) -> str:
+        return json.dumps({"steps": [
+            {"id": "a", "title": "a", "goal": "a", "depends_on": ["ghost"]},
+        ]})
+
+    with pytest.raises(PlanningError, match="unknown step"):
+        await LLMPlanner(dangling).plan(Task(id="t1", goal="x"))
+
+
+async def test_replan_keeps_completed_steps() -> None:
+    responses = iter(
+        [
+            json.dumps({"steps": [{"id": "fix1", "title": "fix", "goal": "repair",
+                                   "depends_on": ["s1"]}]}),
+        ]
+    )
+
+    async def llm(prompt: str) -> str:
+        return next(responses)
+
+    current = PlanGraph(
+        task_id="t1",
+        steps=[
+            Step(id="s1", title="done", goal="g", status=StepStatus.COMPLETED,
+                 result_summary="ok"),
+            Step(id="s2", title="failed", goal="g", status=StepStatus.FAILED, error="boom"),
+        ],
+    )
+    planner = LLMPlanner(llm)
+    merged = await planner.replan(Task(id="t1", goal="x"), current, current.steps[1])
+
+    assert merged.version == 2
+    ids = [s.id for s in merged.steps]
+    assert "s1" in ids and "s2" not in ids and "fix1" in ids
+    assert not merged.has_cycles()
+
+    planner.replan_count = planner._max_replans
+    with pytest.raises(PlanningError, match="budget"):
+        await planner.replan(Task(id="t1", goal="x"), merged, merged.steps[0])
+
+
+# -- DAGScheduler ----------------------------------------------------------------
+
+
+def _diamond_plan(task_id: str) -> PlanGraph:
+    return PlanGraph(
+        task_id=task_id,
+        steps=[
+            Step(id="s1", title="root", goal="g"),
+            Step(id="s2", title="left", goal="g", depends_on=["s1"]),
+            Step(id="s3", title="right", goal="g", depends_on=["s1"]),
+            Step(id="s4", title="join", goal="g", depends_on=["s2", "s3"]),
+        ],
+    )
+
+
+async def test_scheduler_runs_diamond_dag(deps) -> None:
+    state, bus = deps
+    worker = ScriptedWorker()
+    scheduler = DAGScheduler(state, bus, worker)
+    task = Task(goal="diamond")
+    await state.save_task(task)
+
+    status = await scheduler.run(task, _diamond_plan(task.id))
+
+    assert status == TaskStatus.COMPLETED
+    assert worker.order[0] == "s1"
+    assert worker.order[-1] == "s4"
+    assert set(worker.order[1:3]) == {"s2", "s3"}
+
+    plan = await state.get_plan(task.id)
+    assert plan is not None
+    assert all(s.status == StepStatus.COMPLETED for s in plan.steps)
+    assert plan.steps[1].result_summary == "done-s2"
+
+    # downstream context includes upstream summaries
+    assert "done-s1" in worker.contexts["s2"]
+    assert "done-s2" in worker.contexts["s4"] and "done-s3" in worker.contexts["s4"]
+
+
+async def test_scheduler_retries_failing_step(deps) -> None:
+    state, bus = deps
+    worker = ScriptedWorker()
+    worker.fail_times["s1"] = 1
+    scheduler = DAGScheduler(state, bus, worker)
+    task = Task(goal="retry me")
+    await state.save_task(task)
+
+    plan = PlanGraph(task_id=task.id, steps=[Step(id="s1", title="t", goal="g", max_retries=2)])
+    status = await scheduler.run(task, plan)
+
+    assert status == TaskStatus.COMPLETED
+    assert worker.attempts["s1"] == 2
+    assert plan.steps[0].retry_count == 1
+
+
+async def test_scheduler_fails_after_retries_exhausted(deps) -> None:
+    state, bus = deps
+    worker = ScriptedWorker()
+    worker.fail_times["s1"] = 99
+    scheduler = DAGScheduler(state, bus, worker)
+    task = Task(goal="doomed")
+    await state.save_task(task)
+
+    plan = PlanGraph(task_id=task.id, steps=[Step(id="s1", title="t", goal="g", max_retries=1)])
+    status = await scheduler.run(task, plan)
+
+    assert status == TaskStatus.FAILED
+    assert worker.attempts["s1"] == 2
+    assert task.status == TaskStatus.FAILED
+
+
+async def test_scheduler_timeout_marks_step_failed(deps) -> None:
+    state, bus = deps
+    worker = ScriptedWorker()
+    worker.delays["s1"] = 0.2
+    scheduler = DAGScheduler(state, bus, worker)
+    task = Task(goal="slow")
+    await state.save_task(task)
+
+    plan = PlanGraph(
+        task_id=task.id, steps=[Step(id="s1", title="t", goal="g", timeout_seconds=0, max_retries=0)]
+    )
+    status = await scheduler.run(task, plan)
+    assert status == TaskStatus.FAILED
+    assert "timed out" in (plan.steps[0].error or "")
+
+
+async def test_scheduler_replans_on_failure(deps) -> None:
+    state, bus = deps
+    worker = ScriptedWorker()
+    worker.fail_times["bad"] = 99
+
+    async def llm(prompt: str) -> str:
+        assert "failed" in prompt.lower() or "Failed" in prompt
+        return json.dumps({"steps": [{"id": "good", "title": "recover", "goal": "g"}]})
+
+    scheduler = DAGScheduler(state, bus, worker, planner=LLMPlanner(llm))
+    task = Task(goal="recoverable")
+    await state.save_task(task)
+
+    plan = PlanGraph(
+        task_id=task.id, steps=[Step(id="bad", title="t", goal="g", max_retries=0)]
+    )
+    status = await scheduler.run(task, plan)
+
+    assert status == TaskStatus.COMPLETED
+    final = await state.get_plan(task.id)
+    assert final is not None
+    ids = {s.id for s in final.steps}
+    assert "good" in ids and "bad" not in ids
+
+
+async def test_scheduler_honors_cancel(deps) -> None:
+    state, bus = deps
+    worker = ScriptedWorker()
+    worker.delays["s1"] = 0.1
+    scheduler = DAGScheduler(state, bus, worker)
+    task = Task(goal="cancellable")
+    await state.save_task(task)
+    await state.request_cancel(task.id)
+
+    plan = PlanGraph(task_id=task.id, steps=[Step(id="s1", title="t", goal="g")])
+    status = await scheduler.run(task, plan)
+
+    assert status == TaskStatus.CANCELLED
+    assert plan.steps[0].status == StepStatus.SKIPPED
