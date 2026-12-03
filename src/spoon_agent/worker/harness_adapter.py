@@ -71,10 +71,12 @@ class HarnessWorkerAdapter:
         *,
         agent_factory: Callable[..., Any] | None = None,
         allow_local_sandbox: bool = False,
+        hitl_handler: Callable[[str, str | None, dict[str, Any]], Any] | None = None,
     ) -> None:
         self._state = state_store
         self._agent_factory = agent_factory
         self._allow_local_sandbox = allow_local_sandbox
+        self._hitl_handler = hitl_handler
 
     def build_agent_config(self, task: Task, step: Step, profile: WorkerProfile) -> dict[str, Any]:
         """Translate a WorkerProfile into nano-harness HarnessAgentConfig kwargs."""
@@ -125,6 +127,30 @@ class HarnessWorkerAdapter:
         try:
             async for raw in agent.stream_events(prompt):
                 etype, data = _event_fields(raw)
+                if etype == "hitl_interrupt" and self._hitl_handler is not None:
+                    # Coordinator publishes hitl.requested/hitl.resolved and
+                    # blocks until the user decides; the raw interrupt is not
+                    # forwarded to avoid duplicate events.
+                    decision = await self._hitl_handler(task.id, step.id, data)
+                    resume = getattr(agent, "resume", None)
+                    if resume is not None:
+                        result = resume(decision)
+                        if inspect.isawaitable(result):
+                            await result
+                    if str(decision.get("action")) == "reject":
+                        cancel = getattr(agent, "cancel", None)
+                        if cancel is not None:
+                            result = cancel()
+                            if inspect.isawaitable(result):
+                                await result
+                        yield Event(
+                            task_id=task.id,
+                            step_id=step.id,
+                            event_type="worker.error",
+                            payload={"message": "rejected by user via HITL"},
+                        )
+                        return
+                    continue
                 yield Event(
                     task_id=task.id,
                     step_id=step.id,
