@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spoon-agent"
+version = "0.1.0"
+description = "SuperAgent orchestration framework powered by nano-harness runtime."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "nano-harness[docker] @ git+ssh://git@github.com/qiq-mine/nano-harness.git",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "aiosqlite>=0.20",
+]
+
+[project.optional-dependencies]
+cluster = [
+    "psycopg[binary]>=3.2",
+    "redis>=5.2",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+spoon-agent = "spoon_agent.cli.main:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spoon_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = false
+ignore_missing_imports = true
