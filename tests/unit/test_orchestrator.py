@@ -273,3 +273,70 @@ async def test_scheduler_honors_cancel(deps) -> None:
 
     assert status == TaskStatus.CANCELLED
     assert plan.steps[0].status == StepStatus.SKIPPED
+
+
+class StubVerifier:
+    def __init__(self, task_ok: bool) -> None:
+        self.task_ok = task_ok
+        self.task_calls = 0
+
+    async def verify_step(self, task, step, artifacts) -> bool:
+        return True
+
+    async def verify_task(self, task, plan, artifacts) -> bool:
+        self.task_calls += 1
+        return self.task_ok
+
+
+class ArtifactWorker:
+    async def run_step(self, task, step, profile, context: str = ""):
+        yield Event(
+            task_id=task.id, step_id=step.id, event_type="step.result",
+            payload={
+                "summary": "wrote report",
+                "artifacts": [{
+                    "name": "report.md",
+                    "path": f"{task.workspace_dir}/report.md",
+                    "mime_type": "text/markdown",
+                }],
+            },
+        )
+
+
+async def test_scheduler_task_level_verification(deps) -> None:
+    state, bus = deps
+    for ok, expected in ((True, TaskStatus.COMPLETED), (False, TaskStatus.FAILED)):
+        verifier = StubVerifier(task_ok=ok)
+        scheduler = DAGScheduler(state, bus, ScriptedWorker(), verifier=verifier)
+        task = Task(goal=f"verify-{ok}")
+        await state.save_task(task)
+        plan = PlanGraph(task_id=task.id, steps=[Step(id=f"s-{ok}", title="t", goal="g")])
+        status = await scheduler.run(task, plan)
+        assert status == expected
+        assert verifier.task_calls == 1
+
+
+async def test_scheduler_captures_artifacts(deps) -> None:
+    state, bus = deps
+    scheduler = DAGScheduler(state, bus, ArtifactWorker())
+    task = Task(goal="produce artifacts")
+    await state.save_task(task)
+    plan = PlanGraph(task_id=task.id, steps=[Step(id="s1", title="t", goal="g")])
+
+    status = await scheduler.run(task, plan)
+    assert status == TaskStatus.COMPLETED
+
+    artifacts = await state.list_artifacts(task.id)
+    assert len(artifacts) == 1
+    assert artifacts[0].name == "report.md"
+    assert artifacts[0].step_id == "s1"
+    assert artifacts[0].path.endswith("/report.md")
+
+    replayed = []
+    stream = bus.subscribe(task.id).__aiter__()
+    while True:
+        try:
+            replayed.append(await asyncio.wait_for(stream.__anext__(), 0.2))
+        except (TimeoutError, asyncio.TimeoutError):
+            break
+    assert any(e.event_type == "artifact.created" for e in replayed)

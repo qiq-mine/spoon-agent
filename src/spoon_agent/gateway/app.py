@@ -16,7 +16,9 @@ from pydantic import BaseModel, Field
 
 from spoon_agent import __version__
 from spoon_agent.config.settings import Settings, build_bus, build_state, maybe_trace
-from spoon_agent.models.domain import Event, Task
+from spoon_agent.models.domain import Event, Task, TaskStatus
+from spoon_agent.orchestrator.base import Planner, Verifier
+from spoon_agent.orchestrator.dag_scheduler import DAGScheduler
 from spoon_agent.orchestrator.hitl import VALID_ACTIONS, HitlCoordinator
 from spoon_agent.orchestrator.linear import TERMINAL_EVENT_TYPES, LinearTaskRunner
 from spoon_agent.state.base import EventBus, StateStore
@@ -47,6 +49,8 @@ def create_app(
     bus: EventBus | None = None,
     worker: WorkerRunner | None = None,
     coordinator: HitlCoordinator | None = None,
+    planner: Planner | None = None,
+    verifier: Verifier | None = None,
     settings: Settings | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> FastAPI:
@@ -55,6 +59,8 @@ def create_app(
     Dependencies can be injected for testing; defaults are built from
     `Settings.from_env()` on startup, so state/event backends switch between
     SQLite and Postgres/Redis purely via environment configuration.
+    Injecting a planner enables multi-step DAG scheduling; without one the
+    gateway falls back to the single-step linear runner.
     """
     owns_state = state is None
     owns_bus = bus is None
@@ -80,9 +86,16 @@ def create_app(
             )
         else:
             app.state.worker = worker
-        app.state.runner = LinearTaskRunner(state, bus, app.state.worker)
         app.state.state = state
         app.state.bus = bus
+        if planner is not None:
+            app.state.runner = DAGScheduler(
+                state, bus, app.state.worker,
+                planner=planner, verifier=verifier,
+                max_concurrency=cfg.max_concurrency,
+            )
+        else:
+            app.state.runner = LinearTaskRunner(state, bus, app.state.worker)
         yield
         for task in runners.values():
             task.cancel()
@@ -116,7 +129,28 @@ def create_app(
         await bus.publish(
             _event(task.id, "task.created", {"goal": task.goal, "scenario": task.scenario})
         )
-        runners[task.id] = asyncio.create_task(app.state.runner.run(task))
+
+        async def _fail_on_crash(task_id: str, exc: BaseException) -> None:
+            crashed = await state.get_task(task_id)
+            if crashed is not None and crashed.status not in (
+                TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED
+            ):
+                crashed.status = TaskStatus.FAILED
+                await state.save_task(crashed)
+            await bus.publish(
+                _event(task_id, "task.failed", {"error": f"{type(exc).__name__}: {exc}"})
+            )
+
+        def _on_runner_done(runner_task: asyncio.Task, task_id: str = task.id) -> None:
+            if runner_task.cancelled():
+                return
+            exc = runner_task.exception()
+            if exc is not None:
+                asyncio.get_running_loop().create_task(_fail_on_crash(task_id, exc))
+
+        runner_task = asyncio.create_task(app.state.runner.run(task))
+        runner_task.add_done_callback(_on_runner_done)
+        runners[task.id] = runner_task
         return json.loads(task.model_dump_json())
 
     @app.get("/api/tasks")

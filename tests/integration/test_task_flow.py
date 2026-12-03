@@ -24,7 +24,7 @@ class FakeWorker:
         self.delay = delay
 
     async def run_step(
-        self, task: Task, step: Step, profile: WorkerProfile
+        self, task: Task, step: Step, profile: WorkerProfile, context: str = ""
     ) -> AsyncIterator[Event]:
         for i in range(self.count):
             if self.delay:
@@ -39,7 +39,7 @@ class FakeWorker:
 
 class FailingWorker:
     async def run_step(
-        self, task: Task, step: Step, profile: WorkerProfile
+        self, task: Task, step: Step, profile: WorkerProfile, context: str = ""
     ) -> AsyncIterator[Event]:
         raise RuntimeError("sandbox exploded")
         yield  # pragma: no cover

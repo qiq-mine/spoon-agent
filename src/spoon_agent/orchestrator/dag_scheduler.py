@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 from spoon_agent.config.profiles import DEFAULT_PROFILES, WorkerProfile
@@ -79,6 +80,16 @@ class DAGScheduler:
 
             done = {s.id for s in plan.steps if s.status in (StepStatus.COMPLETED, StepStatus.SKIPPED)}
             if len(done) == len(plan.steps):
+                if self._verifier is not None:
+                    task.status = TaskStatus.VERIFYING
+                    await self._state.save_task(task)
+                    await self._publish(task.id, "task.verifying", {})
+                    artifacts = await self._state.list_artifacts(task.id)
+                    if not await self._verifier.verify_task(task, plan, artifacts):
+                        return await self._finish(
+                            task, plan, TaskStatus.FAILED, "task.failed",
+                            {"error": "task-level verification failed"},
+                        )
                 return await self._finish(task, plan, TaskStatus.COMPLETED, "task.completed")
 
             ready = plan.ready_steps()
@@ -144,6 +155,7 @@ class DAGScheduler:
                         text = payload.get("summary") or payload.get("text")
                         if text:
                             summaries.append(str(text))
+                    await self._capture_artifacts(task, step, payload)
         except TimeoutError:
             error = f"step timed out after {step.timeout_seconds}s"
             await self._publish(task.id, "step.timeout", {"error": error}, step_id=step.id)
@@ -175,6 +187,27 @@ class DAGScheduler:
         await self._publish(
             task.id, "step.completed", {"title": step.title}, step_id=step.id
         )
+
+    async def _capture_artifacts(self, task: Task, step: Step, payload: dict[str, Any]) -> None:
+        """Persist artifacts declared in worker event payloads."""
+        for spec in payload.get("artifacts") or []:
+            if not isinstance(spec, dict) or not spec.get("path"):
+                continue
+            path = str(spec["path"])
+            artifact = Artifact(
+                task_id=task.id,
+                step_id=step.id,
+                name=str(spec.get("name") or Path(path).name),
+                path=path,
+                mime_type=str(spec.get("mime_type") or "application/octet-stream"),
+                summary=str(spec.get("summary") or ""),
+            )
+            await self._state.save_artifact(artifact)
+            await self._publish(
+                task.id, "artifact.created",
+                {"artifact_id": artifact.id, "name": artifact.name, "path": artifact.path},
+                step_id=step.id,
+            )
 
     async def _build_context(self, task: Task, plan: PlanGraph, step: Step) -> str:
         """Inject upstream result summaries and artifact lists into the prompt."""
