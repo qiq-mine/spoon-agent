@@ -15,11 +15,11 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from spoon_agent import __version__
+from spoon_agent.config.settings import Settings, build_bus, build_state, maybe_trace
 from spoon_agent.models.domain import Event, Task
 from spoon_agent.orchestrator.hitl import VALID_ACTIONS, HitlCoordinator
 from spoon_agent.orchestrator.linear import TERMINAL_EVENT_TYPES, LinearTaskRunner
 from spoon_agent.state.base import EventBus, StateStore
-from spoon_agent.state.sqlite import SqliteEventBus, SqliteStateStore
 from spoon_agent.worker.harness_adapter import HarnessWorkerAdapter
 from spoon_agent.worker.runner import WorkerRunner
 
@@ -47,12 +47,14 @@ def create_app(
     bus: EventBus | None = None,
     worker: WorkerRunner | None = None,
     coordinator: HitlCoordinator | None = None,
+    settings: Settings | None = None,
     db_path: str = DEFAULT_DB_PATH,
 ) -> FastAPI:
     """Create the local-first spoon-agent HTTP/SSE API application.
 
-    Dependencies can be injected for testing; defaults are built lazily on
-    startup (SQLite under ~/.spoon-agent, HarnessWorkerAdapter worker).
+    Dependencies can be injected for testing; defaults are built from
+    `Settings.from_env()` on startup, so state/event backends switch between
+    SQLite and Postgres/Redis purely via environment configuration.
     """
     owns_state = state is None
     owns_bus = bus is None
@@ -61,14 +63,13 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal state, bus
+        cfg = settings or Settings.from_env()
+        if db_path != DEFAULT_DB_PATH:
+            cfg = cfg.model_copy(update={"db_path": db_path})
         if state is None:
-            sqlite_state = SqliteStateStore(db_path)
-            await sqlite_state.init()
-            state = sqlite_state
+            state = await build_state(cfg)
         if bus is None:
-            sqlite_bus = SqliteEventBus(db_path)
-            await sqlite_bus.init()
-            bus = sqlite_bus
+            bus = maybe_trace(await build_bus(cfg), cfg)
         if coordinator is None:
             app.state.coordinator = HitlCoordinator(state, bus)
         else:
@@ -85,10 +86,11 @@ def create_app(
         yield
         for task in runners.values():
             task.cancel()
-        if owns_state and isinstance(state, SqliteStateStore):
+        if owns_state and hasattr(state, "aclose"):
             await state.aclose()
-        if owns_bus and isinstance(bus, SqliteEventBus):
-            await bus.aclose()
+        inner_bus = getattr(bus, "_inner", bus)
+        if owns_bus and hasattr(inner_bus, "aclose"):
+            await inner_bus.aclose()
 
     app = FastAPI(
         title="spoon-agent",
