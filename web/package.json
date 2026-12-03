@@ -1,26 +1,24 @@
 {
   "name": "spoon-agent-web",
-  "version": "0.1.0",
   "private": true,
-  "description": "LobeUI-based SuperAgent workspace frontend for spoon-agent.",
+  "version": "0.1.0",
+  "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "tsc -b && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
-    "@lobehub/ui": "^1.0.0",
-    "antd": "^5.22.0",
-    "antd-style": "^3.7.0",
-    "lucide-react": "^0.460.0",
+    "@lobehub/ui": "^1.105.0",
+    "antd": "^5.21.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
-    "@types/react": "^18.3.12",
-    "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.4",
-    "typescript": "^5.6.3",
-    "vite": "^6.0.0"
+    "@types/react": "^18.3.5",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "typescript": "^5.5.4",
+    "vite": "^5.4.3"
   }
 }

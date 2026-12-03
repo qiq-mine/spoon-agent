@@ -15,3 +15,4 @@ venv/
 *.sqlite3
 .env
 .spoon-agent/
+node_modules/
