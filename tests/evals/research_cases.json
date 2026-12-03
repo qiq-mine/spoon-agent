@@ -1,0 +1,50 @@
+[
+  {
+    "id": "research-001",
+    "prompt": "调研 2025-2026 年主流 Python Agent 编排框架（LangGraph、AutoGen、CrewAI、nano-harness）的架构差异，输出竞品分析报告",
+    "scenario": "deep_research",
+    "report_names": ["report"],
+    "required_sections": ["## 结论", "## 参考"],
+    "min_citations": 5
+  },
+  {
+    "id": "research-002",
+    "prompt": "调研 SQLite 与 Postgres 在多 Agent 状态存储场景下的取舍，给出技术选型报告",
+    "scenario": "deep_research",
+    "report_names": ["report"],
+    "required_sections": ["## 结论", "## 参考"],
+    "min_citations": 4
+  },
+  {
+    "id": "research-003",
+    "prompt": "撰写 LLM 可观测性（Langfuse / LangSmith / OpenTelemetry GenAI）行业简报",
+    "scenario": "deep_research",
+    "report_names": ["report", "简报"],
+    "required_sections": ["## 结论", "## 参考"],
+    "min_citations": 4
+  },
+  {
+    "id": "research-004",
+    "prompt": "调研容器沙箱（Docker、gVisor、Firecracker、bwrap）在代码执行代理中的安全边界，输出对比报告",
+    "scenario": "deep_research",
+    "report_names": ["report"],
+    "required_sections": ["## 结论", "## 参考"],
+    "min_citations": 4
+  },
+  {
+    "id": "research-005",
+    "prompt": "调研 SSE 与 WebSocket 在 Agent 事件流推送中的工程实践，输出技术选型报告",
+    "scenario": "deep_research",
+    "report_names": ["report"],
+    "required_sections": ["## 结论", "## 参考"],
+    "min_citations": 3
+  },
+  {
+    "id": "research-006",
+    "prompt": "撰写 Human-in-the-loop 审批模式在自动化代理产品中的落地现状简报",
+    "scenario": "deep_research",
+    "report_names": ["report", "简报"],
+    "required_sections": ["## 结论", "## 参考"],
+    "min_citations": 3
+  }
+]
