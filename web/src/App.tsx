@@ -478,9 +478,13 @@ export default function Workbench() {
         onCancel={() => setPreview(null)}
       >
         {preview && (
-          preview.name.endsWith('.md')
-            ? <Markdown>{preview.content}</Markdown>
-            : <pre style={{ maxHeight: '60vh', overflow: 'auto' }}>{preview.content}</pre>
+          <div style={{ maxHeight: '60vh', overflow: 'auto' }}>
+            {/\.(md|markdown)$/i.test(preview.name) ? (
+              <Markdown>{preview.content}</Markdown>
+            ) : (
+              <Markdown>{'```\n' + preview.content + '\n```'}</Markdown>
+            )}
+          </div>
         )}
       </Modal>
     </Layout>
