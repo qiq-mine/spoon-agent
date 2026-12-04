@@ -17,6 +17,7 @@ npm install
 npm run dev      # http://localhost:5173，/api 代理到 http://127.0.0.1:8080
 npm run build    # tsc 类型检查 + vite 产物构建（dist/）
 npm run preview  # 本地预览构建产物
+npm test         # node 内置 test runner 跑 web/test/*.test.ts，无需额外依赖
 ```
 
 后端启动方式（仓库根目录）：

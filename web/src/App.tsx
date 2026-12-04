@@ -10,6 +10,7 @@ import {
   TaskEventStream, TaskInfo, TERMINAL_EVENTS, artifactContentUrl, cancelTask,
   createTask, getTask, listArtifacts, listTasks, resolveHitl,
 } from './api';
+import { eventsToChat } from './chat';
 
 const { Sider, Header, Content } = Layout;
 
@@ -33,87 +34,6 @@ const STEP_COLOR: Record<string, string> = {
   failed: '#ff4d4f',
   skipped: '#bbb',
 };
-
-interface ChatItem {
-  key: string;
-  kind: 'user' | 'assistant' | 'tool' | 'system' | 'hitl' | 'error';
-  text: string;
-  event?: TaskEvent;
-}
-
-function eventsToChat(task: TaskInfo | null, events: TaskEvent[]): ChatItem[] {
-  const items: ChatItem[] = [];
-  if (task) items.push({ key: 'goal', kind: 'user', text: task.goal });
-  let tokenBuf: { key: string; text: string } | null = null;
-  const flush = () => {
-    if (tokenBuf && tokenBuf.text) {
-      items.push({ key: tokenBuf.key, kind: 'assistant', text: tokenBuf.text });
-    }
-    tokenBuf = null;
-  };
-  for (const ev of events) {
-    switch (ev.event_type) {
-      case 'worker.token':
-      case 'worker.message': {
-        const text = String(ev.payload.text ?? ev.payload.summary ?? '');
-        const key = `msg-${ev.step_id ?? 'task'}`;
-        if (!tokenBuf || tokenBuf.key !== key) {
-          flush();
-          tokenBuf = { key, text: '' };
-        }
-        tokenBuf.text += text;
-        break;
-      }
-      case 'worker.tool_call':
-        flush();
-        items.push({
-          key: `tc-${ev.seq}`, kind: 'tool', event: ev,
-          text: `调用工具 \`${String(ev.payload.tool ?? '?')}\``,
-        });
-        break;
-      case 'worker.tool_result':
-        flush();
-        items.push({
-          key: `tr-${ev.seq}`, kind: 'tool', event: ev,
-          text: String(ev.payload.output ?? JSON.stringify(ev.payload)).slice(0, 2000),
-        });
-        break;
-      case 'hitl.requested':
-        flush();
-        items.push({ key: `hitl-${ev.seq}`, kind: 'hitl', event: ev, text: '' });
-        break;
-      case 'worker.error':
-      case 'step.failed':
-      case 'task.failed':
-        flush();
-        items.push({
-          key: `err-${ev.seq}`, kind: 'error', event: ev,
-          text: String(ev.payload.message ?? ev.payload.error ?? '执行失败'),
-        });
-        break;
-      case 'step.started':
-        flush();
-        items.push({
-          key: `ss-${ev.seq}`, kind: 'system',
-          text: `▶ 步骤开始：${String(ev.payload.title ?? '')}（${String(ev.payload.role ?? '')}）`,
-        });
-        break;
-      case 'step.completed':
-        items.push({ key: `sc-${ev.seq}`, kind: 'system', text: `✔ 步骤完成：${String(ev.payload.title ?? '')}` });
-        break;
-      case 'task.completed':
-        items.push({ key: `done-${ev.seq}`, kind: 'system', text: '🎉 任务已完成' });
-        break;
-      case 'task.cancelled':
-        items.push({ key: `cancel-${ev.seq}`, kind: 'system', text: '任务已取消' });
-        break;
-      default:
-        break;
-    }
-  }
-  flush();
-  return items;
-}
 
 function buildPlanTree(task: TaskInfo | null): DataNode[] {
   const steps = task?.plan?.steps ?? [];
