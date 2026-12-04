@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -34,6 +35,22 @@ class ModelEndpoint:
     def model_ref(self) -> str:
         """`<provider_id>/<model_id>` form used by nano-harness model selection."""
         return f"{self.provider_id}/{self.model}"
+
+
+def docker_backend_spec(workspace_dir: str, *, allow_network: bool = False) -> dict[str, Any]:
+    """Docker backend spec binding the host workspace at the same container path.
+
+    nano-harness does not bind-mount `workspace_dir` by default, so without this
+    mount worker output would live only in the container filesystem: the
+    artifacts API reads host paths and the verifier runs in its own container,
+    so neither could see it. Binding at the identical path means no translation
+    is needed between host and container paths.
+    """
+    return {
+        "type": SandboxType.DOCKER.value,
+        "allow_network": allow_network,
+        "volumes": {workspace_dir: {"bind": workspace_dir, "mode": "rw"}},
+    }
 
 
 class WorkerProfile(BaseModel):

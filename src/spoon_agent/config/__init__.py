@@ -4,6 +4,7 @@ from spoon_agent.config.profiles import (
     ModelEndpoint,
     SandboxType,
     WorkerProfile,
+    docker_backend_spec,
 )
 from spoon_agent.config.settings import Settings, build_bus, build_state, maybe_trace
 
@@ -16,5 +17,6 @@ __all__ = [
     "WorkerProfile",
     "build_bus",
     "build_state",
+    "docker_backend_spec",
     "maybe_trace",
 ]

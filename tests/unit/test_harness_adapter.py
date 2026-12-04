@@ -21,6 +21,7 @@ from spoon_agent.config.profiles import (
     ModelEndpoint,
     SandboxType,
     WorkerProfile,
+    docker_backend_spec,
 )
 from spoon_agent.models.domain import Step, Task
 from spoon_agent.state.sqlite import SqliteStateStore
@@ -115,9 +116,18 @@ def test_build_agent_config_only_uses_real_harness_fields(
 
     assert config["name"] == "spoon-coder"
     assert config["workspace_dir"] == str(tmp_path / "task-ws")
-    assert config["backend"] == {"type": "docker", "allow_network": False}
+    assert config["backend"] == docker_backend_spec(str(tmp_path / "task-ws"))
     # Per-invocation concerns belong to ChatRequest, not HarnessAgentConfig.
     assert not {"model", "skills", "mcp_servers", "conversation_mode"} & set(config)
+
+
+def test_docker_backend_binds_the_host_workspace(tmp_path: Path) -> None:
+    """Worker output must survive on the host: artifacts and the verifier read it there."""
+    workspace = str(tmp_path / "task-ws")
+    spec = docker_backend_spec(workspace, allow_network=True)
+    assert spec["type"] == "docker"
+    assert spec["allow_network"] is True
+    assert spec["volumes"] == {workspace: {"bind": workspace, "mode": "rw"}}
 
 
 def test_endpoint_becomes_provider_and_default_model(
@@ -150,7 +160,7 @@ def test_agent_config_constructs_a_real_harness_config(
     real = nano.HarnessAgentConfig(**harness_config_kwargs(nano, config))
     assert real.name == "spoon-coder"
     assert str(real.workspace_dir) == str(tmp_path / "task-ws")
-    assert real.backend == {"type": "docker", "allow_network": True}
+    assert real.backend == docker_backend_spec(str(tmp_path / "task-ws"), allow_network=True)
     assert real.default_model == "spoon/m1"
     assert real.providers[0].models[0].id == "m1"
 
@@ -167,7 +177,9 @@ def test_docker_sandbox_enforced_without_debug_flag(
     step = Step(title="t", goal="g")
 
     config = HarnessWorkerAdapter(store).build_agent_config(_task(tmp_path), step, profile)
-    assert config["backend"] == {"type": "docker", "allow_network": True}
+    assert config["backend"] == docker_backend_spec(
+        str(tmp_path / "task-ws"), allow_network=True
+    )
 
     debug = HarnessWorkerAdapter(store, allow_local_sandbox=True)
     assert debug.build_agent_config(_task(tmp_path), step, profile)["backend"] == "local_shell"

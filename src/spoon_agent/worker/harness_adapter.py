@@ -19,7 +19,12 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from typing import Any
 
-from spoon_agent.config.profiles import ModelEndpoint, SandboxType, WorkerProfile
+from spoon_agent.config.profiles import (
+    ModelEndpoint,
+    SandboxType,
+    WorkerProfile,
+    docker_backend_spec,
+)
 from spoon_agent.models.domain import Event, Step, Task
 from spoon_agent.state.base import StateStore
 
@@ -130,9 +135,12 @@ class HarnessWorkerAdapter:
         belong to ChatRequest and are built by `build_request`.
         """
         sandbox = self.resolve_sandbox(profile)
-        backend: Any = sandbox.value
         if sandbox == SandboxType.DOCKER:
-            backend = {"type": sandbox.value, "allow_network": profile.allow_network}
+            backend: Any = docker_backend_spec(
+                task.workspace_dir, allow_network=profile.allow_network
+            )
+        else:
+            backend = sandbox.value
 
         config: dict[str, Any] = {
             "name": f"spoon-{profile.role}",

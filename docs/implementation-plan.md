@@ -28,7 +28,7 @@
 ### 0.2 `nano-harness` Worker 适配（`src/spoon_agent/worker/harness_adapter.py`）
 - 实现 `HarnessWorkerAdapter`（实现 `WorkerRunner` 协议）：
   - 将 `WorkerProfile` 映射为 `nano_harness.HarnessAgentConfig`（`name`、`workspace_dir`、`backend`，以及由 `ModelEndpoint` 生成的 `providers` / `default_model`）；`model`、`skills`、`mcp_servers`、`conversation_mode` 属于单次调用参数，映射到 `ChatRequest`。
-  - 强制装配 `docker` 后端（支持配置降级开关仅限本地调试）。
+  - 强制装配 `docker` 后端（支持配置降级开关仅限本地调试）。backend spec 由 `config.profiles.docker_backend_spec` 统一生成，并把 `task.workspace_dir` 以 rw 挂载到容器内**同一路径**：nano-harness 默认不挂载宿主工作区，不挂载则 worker 产物只存在于容器内，Artifacts 接口与验收命令都看不到。挂载边界仅限该任务工作区，不挂宿主根，不启用 `allow_host_root`。
   - 消费 `HarnessAgent.stream(request)` 的字典 chunk，将 `nano-harness` 原生事件（token、reasoning、tool_call_chunk、tool_result、usage、state_update、state_snapshot、custom）归一化为 `spoon_agent.models.Event`；`hitl_required` 交给 `HitlCoordinator`，凭 `resume_hitl(thread_id, [decision])` 续跑。
   - 监听 `StateStore.is_cancelled(task_id)`，触发时调用 `HarnessAgent.cancel(thread_id)` 中止当前执行（`thread_id` 为 `f"{task.id}:{step.id}"`）。
 
