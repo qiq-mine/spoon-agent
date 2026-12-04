@@ -340,8 +340,13 @@ async def test_hitl_required_is_resolved_then_stream_resumes(
     task, step = _task(tmp_path), Step(title="t", goal="g")
     events = await _run(_adapter(store, agent, hitl_handler=handler), task, step)
 
-    assert [e.event_type for e in events] == ["worker.token", "worker.token"]
-    assert [e.payload["text"] for e in events] == ["working", "resumed"]
+    assert [e.event_type for e in events] == [
+        "worker.token", "worker.hitl_waiting", "worker.hitl_resolved", "worker.token",
+    ]
+    tokens = [e.payload["text"] for e in events if e.event_type == "worker.token"]
+    assert tokens == ["working", "resumed"]
+    assert events[1].payload == {"tool": "shell", "args": {"cmd": "rm -rf build"}}
+    assert events[2].payload == {"decision": {"action": "approve", "note": "go"}}
     assert seen == [(task.id, step.id, {"tool": "shell", "args": {"cmd": "rm -rf build"}})]
     assert agent.resume_calls == [
         (thread_id_for(task, step), [{"action": "approve", "note": "go"}])
@@ -373,7 +378,10 @@ async def test_nested_hitl_interrupts_are_all_resolved(
 
     events = await _run(_adapter(store, agent, hitl_handler=handler), _task(tmp_path),
                         Step(title="t", goal="g"))
-    assert [e.event_type for e in events] == ["worker.token"]
+    assert [e.event_type for e in events] == [
+        "worker.hitl_waiting", "worker.hitl_resolved",
+        "worker.hitl_waiting", "worker.hitl_resolved", "worker.token",
+    ]
     assert [d[1][0]["i"] for d in agent.resume_calls] == [1, 2]
     assert approvals == []
 
@@ -433,6 +441,24 @@ async def test_cancel_flag_calls_agent_cancel_with_thread_id(
     assert len(events) < 50
     assert events[-1].event_type == "worker.error"
     assert events[-1].payload["message"] == "cancelled by user"
+
+
+async def test_abandoning_the_stream_stops_the_agent(
+    tmp_path: Path, store: SqliteStateStore
+) -> None:
+    """A step timeout closes the stream; the sandboxed agent must not keep running."""
+    agent = FakeAgent([{"type": "token", "content": f"t{i}"} for i in range(50)], delay=0.02)
+    task, step = _task(tmp_path), Step(title="t", goal="g")
+    stream = _adapter(store, agent).run_step(task, step, DEFAULT_PROFILES["coder"])
+
+    seen = 0
+    async for _ in stream:
+        seen += 1
+        if seen == 2:
+            break
+    await stream.aclose()
+
+    assert agent.cancelled_threads == [thread_id_for(task, step)]
 
 
 async def test_cancel_poller_does_not_leak(tmp_path: Path, store: SqliteStateStore) -> None:

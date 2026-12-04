@@ -27,6 +27,7 @@ from spoon_agent.config.profiles import (
 )
 from spoon_agent.models.domain import Event, Step, Task
 from spoon_agent.state.base import StateStore
+from spoon_agent.worker.runner import HITL_RESOLVED_EVENT, HITL_WAITING_EVENT
 
 # nano-harness `AgentEventType` values (protocols/langgraph.py) mapped onto the
 # unified spoon-agent event vocabulary. `hitl_required` is handled separately
@@ -237,10 +238,18 @@ class HarnessWorkerAdapter:
         thread_id = str(request["thread_id"])
 
         cancel_poller = asyncio.create_task(self._poll_cancel(agent, task.id, thread_id))
+        finished = False
         try:
             async for event in self._consume(agent, task, step, request, thread_id):
                 yield event
+            finished = True
         finally:
+            if not finished:
+                # A step timeout or a closing consumer abandons the stream; the
+                # sandboxed agent keeps running unless it is stopped here.
+                pending = self._stop_agent(agent, thread_id)
+                if pending is not None:
+                    pending.close()
             cancel_poller.cancel()
             with suppress(asyncio.CancelledError):
                 await cancel_poller
@@ -270,7 +279,13 @@ class HarnessWorkerAdapter:
                         {"message": "step needs human approval but no HITL handler is set"},
                     )
                     return
+                # Markers let the scheduler stop the step timeout: waiting for a
+                # human is not execution time and must not fail the step.
+                yield self._event(task, step, HITL_WAITING_EVENT, data)
                 decision = await self._hitl_handler(task.id, step.id, data)
+                yield self._event(
+                    task, step, HITL_RESOLVED_EVENT, {"decision": json_safe(decision)}
+                )
                 if str(decision.get("action")) == "reject":
                     agent.cancel(thread_id)
                     yield self._event(
@@ -295,9 +310,20 @@ class HarnessWorkerAdapter:
         while True:
             await asyncio.sleep(CANCEL_POLL_INTERVAL_SECONDS)
             if await self._state.is_cancelled(task_id):
-                cancel = getattr(agent, "cancel", None)
-                if cancel is not None:
-                    result = cancel(thread_id)
-                    if inspect.isawaitable(result):
-                        await result
+                pending = self._stop_agent(agent, thread_id)
+                if pending is not None:
+                    await pending
                 return
+
+    @staticmethod
+    def _stop_agent(agent: Any, thread_id: str) -> Any:
+        """Call the agent's cancel hook, returning its awaitable if it has one.
+
+        Generator teardown cannot await safely, so the caller decides what to do
+        with the result instead of this helper.
+        """
+        cancel = getattr(agent, "cancel", None)
+        if cancel is None:
+            return None
+        result = cancel(thread_id)
+        return result if inspect.isawaitable(result) else None

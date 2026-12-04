@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,11 @@ from spoon_agent.models.domain import (
 from spoon_agent.orchestrator.base import Planner, Verifier
 from spoon_agent.orchestrator.planner import PlanningError
 from spoon_agent.state.base import EventBus, StateStore
-from spoon_agent.worker.runner import WorkerRunner
+from spoon_agent.worker.runner import (
+    HITL_RESOLVED_EVENT,
+    HITL_WAITING_EVENT,
+    WorkerRunner,
+)
 
 
 class DAGScheduler:
@@ -78,7 +83,10 @@ class DAGScheduler:
             if await self._state.is_cancelled(task.id):
                 return await self._finish(task, plan, TaskStatus.CANCELLED, "task.cancelled")
 
-            done = {s.id for s in plan.steps if s.status in (StepStatus.COMPLETED, StepStatus.SKIPPED)}
+            done = {
+                s.id for s in plan.steps
+                if s.status in (StepStatus.COMPLETED, StepStatus.SKIPPED)
+            }
             if len(done) == len(plan.steps):
                 if self._verifier is not None:
                     task.status = TaskStatus.VERIFYING
@@ -116,6 +124,10 @@ class DAGScheduler:
             results = await asyncio.gather(
                 *(self._run_step_guarded(task, plan, step) for step in ready)
             )
+            if await self._state.is_cancelled(task.id):
+                # Before any retry bookkeeping: a cancelled step must not consume
+                # its retry budget or be dispatched again.
+                return await self._finish(task, plan, TaskStatus.CANCELLED, "task.cancelled")
             for step in ready:
                 if step.status == StepStatus.FAILED and step.retry_count < step.max_retries:
                     step.retry_count += 1
@@ -144,9 +156,19 @@ class DAGScheduler:
 
         summaries: list[str] = []
         error: str | None = None
+        loop = asyncio.get_running_loop()
+        stream = self._worker.run_step(task, step, profile, context=context)
         try:
-            async with asyncio.timeout(step.timeout_seconds):
-                async for event in self._worker.run_step(task, step, profile, context=context):
+            async with asyncio.timeout_at(loop.time() + step.timeout_seconds) as deadline:
+                async for event in stream:
+                    if event.event_type == HITL_WAITING_EVENT:
+                        # A human deciding is not the step running: stop the clock
+                        # until the decision arrives, then re-arm it.
+                        deadline.reschedule(None)
+                        continue
+                    if event.event_type == HITL_RESOLVED_EVENT:
+                        deadline.reschedule(loop.time() + step.timeout_seconds)
+                        continue
                     await self._bus.publish(event)
                     if event.event_type == "worker.error":
                         error = str(event.payload.get("message", json.dumps(event.payload)))
@@ -163,6 +185,23 @@ class DAGScheduler:
             raise
         except Exception as exc:  # noqa: BLE001 - surfaced as step.failed event
             error = f"{type(exc).__name__}: {exc}"
+        finally:
+            # Close the stream explicitly: that is what tells the worker to stop
+            # the sandboxed agent, which a timeout alone does not do.
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                with suppress(Exception):
+                    await aclose()
+
+        if await self._state.is_cancelled(task.id):
+            # Whatever the worker managed to emit, the step did not finish on its
+            # own terms; it must not be recorded as completed or retried.
+            step.status = StepStatus.SKIPPED
+            step.error = None
+            await self._publish(
+                task.id, "step.cancelled", {"title": step.title}, step_id=step.id
+            )
+            return
 
         if error is not None:
             step.status = StepStatus.FAILED

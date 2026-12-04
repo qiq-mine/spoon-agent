@@ -20,6 +20,7 @@ from spoon_agent.models.domain import (
 from spoon_agent.orchestrator.dag_scheduler import DAGScheduler
 from spoon_agent.orchestrator.planner import LLMPlanner, PlanningError
 from spoon_agent.state.sqlite import SqliteEventBus, SqliteStateStore
+from spoon_agent.worker.runner import HITL_RESOLVED_EVENT, HITL_WAITING_EVENT
 
 
 class ScriptedWorker:
@@ -227,7 +228,8 @@ async def test_scheduler_timeout_marks_step_failed(deps) -> None:
     await state.save_task(task)
 
     plan = PlanGraph(
-        task_id=task.id, steps=[Step(id="s1", title="t", goal="g", timeout_seconds=0, max_retries=0)]
+        task_id=task.id,
+        steps=[Step(id="s1", title="t", goal="g", timeout_seconds=0, max_retries=0)],
     )
     status = await scheduler.run(task, plan)
     assert status == TaskStatus.FAILED
@@ -273,6 +275,121 @@ async def test_scheduler_honors_cancel(deps) -> None:
 
     assert status == TaskStatus.CANCELLED
     assert plan.steps[0].status == StepStatus.SKIPPED
+
+
+async def _bus_event_types(bus: SqliteEventBus, task_id: str) -> list[str]:
+    cursor = await bus.db.execute(
+        "SELECT event_type FROM events WHERE task_id = ? ORDER BY seq", (task_id,)
+    )
+    return [row["event_type"] for row in await cursor.fetchall()]
+
+
+class HitlWaitingWorker:
+    """Suspends longer than the step timeout between the two HITL markers."""
+
+    def __init__(self, wait: float) -> None:
+        self.wait = wait
+        self.closed = False
+
+    async def run_step(self, task, step, profile, context: str = ""):
+        try:
+            yield Event(task_id=task.id, step_id=step.id, event_type=HITL_WAITING_EVENT,
+                        payload={})
+            await asyncio.sleep(self.wait)
+            yield Event(task_id=task.id, step_id=step.id, event_type=HITL_RESOLVED_EVENT,
+                        payload={})
+            yield Event(task_id=task.id, step_id=step.id, event_type="step.result",
+                        payload={"summary": "ok"})
+        finally:
+            self.closed = True
+
+
+class HangingWorker:
+    """Never yields again, so the step timeout has to cut it off."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def run_step(self, task, step, profile, context: str = ""):
+        try:
+            yield Event(task_id=task.id, step_id=step.id, event_type="worker.token",
+                        payload={"text": "starting"})
+            await asyncio.sleep(30)
+        finally:
+            self.closed = True
+
+
+class CancelAwareWorker:
+    """Reports cancellation the way HarnessWorkerAdapter does."""
+
+    def __init__(self, state) -> None:
+        self._state = state
+        self.attempts = 0
+
+    async def run_step(self, task, step, profile, context: str = ""):
+        self.attempts += 1
+        for _ in range(500):
+            await asyncio.sleep(0.02)
+            if await self._state.is_cancelled(task.id):
+                yield Event(task_id=task.id, step_id=step.id, event_type="worker.error",
+                            payload={"message": "cancelled by user"})
+                return
+        yield Event(task_id=task.id, step_id=step.id, event_type="step.result",
+                    payload={"summary": "too late"})
+
+
+async def test_hitl_wait_does_not_count_against_the_step_timeout(deps) -> None:
+    state, bus = deps
+    worker = HitlWaitingWorker(wait=1.5)
+    scheduler = DAGScheduler(state, bus, worker)
+    task = Task(goal="g")
+    await state.save_task(task)
+    plan = PlanGraph(task_id=task.id,
+                     steps=[Step(id="s1", title="t", goal="g", timeout_seconds=1)])
+
+    assert await scheduler.run(task, plan) == TaskStatus.COMPLETED
+    assert plan.steps[0].status == StepStatus.COMPLETED
+    assert "step.timeout" not in await _bus_event_types(bus, task.id)
+    assert worker.closed is True
+
+
+async def test_step_timeout_closes_the_worker_stream(deps) -> None:
+    state, bus = deps
+    worker = HangingWorker()
+    scheduler = DAGScheduler(state, bus, worker)
+    task = Task(goal="g")
+    await state.save_task(task)
+    plan = PlanGraph(
+        task_id=task.id,
+        steps=[Step(id="s1", title="t", goal="g", timeout_seconds=1, max_retries=0)],
+    )
+
+    assert await scheduler.run(task, plan) == TaskStatus.FAILED
+    assert str(plan.steps[0].error).startswith("step timed out")
+    assert "step.timeout" in await _bus_event_types(bus, task.id)
+    # Closing the stream is what tells the worker to stop the sandboxed agent.
+    assert worker.closed is True
+
+
+async def test_cancel_during_a_wave_skips_the_step_without_retrying(deps) -> None:
+    state, bus = deps
+    worker = CancelAwareWorker(state)
+    scheduler = DAGScheduler(state, bus, worker)
+    task = Task(goal="g")
+    await state.save_task(task)
+    plan = PlanGraph(task_id=task.id, steps=[Step(id="s1", title="t", goal="g")])
+
+    running = asyncio.create_task(scheduler.run(task, plan))
+    await asyncio.sleep(0.05)
+    await state.request_cancel(task.id)
+
+    assert await running == TaskStatus.CANCELLED
+    assert plan.steps[0].status == StepStatus.SKIPPED
+    assert worker.attempts == 1
+    types = await _bus_event_types(bus, task.id)
+    assert "step.cancelled" in types
+    assert "step.retrying" not in types
+    assert "step.completed" not in types
 
 
 class StubVerifier:
@@ -337,6 +454,6 @@ async def test_scheduler_captures_artifacts(deps) -> None:
     while True:
         try:
             replayed.append(await asyncio.wait_for(stream.__anext__(), 0.2))
-        except (TimeoutError, asyncio.TimeoutError):
+        except TimeoutError:
             break
     assert any(e.event_type == "artifact.created" for e in replayed)
