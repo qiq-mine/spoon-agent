@@ -4,8 +4,10 @@
   CommandRunner and checks exit codes. SandboxCommandRunner is the real one: it
   executes inside the task's docker sandbox. There is no host fallback — when
   no runner is wired, verification fails closed instead of executing anything.
-- ResearchVerifier: checks the report artifact exists on disk, contains the
-  required sections and carries traceable citations.
+- ResearchVerifier: checks the report artifact is a regular file inside the
+  task workspace, contains the required sections and carries traceable
+  citations. Artifact paths are worker-declared, so the same containment rule
+  the download endpoint uses applies here (`resolve_artifact_path`).
 - ScenarioVerifier: dispatches by task.scenario.
 """
 
@@ -24,6 +26,9 @@ from spoon_agent.models.domain import Artifact, PlanGraph, Step, Task
 
 DEFAULT_REQUIRED_SECTIONS = ["## 结论", "## 参考"]
 CITATION_PATTERN = re.compile(r"https?://\S+|\[\d+\]")
+# Verification reads the whole report into memory; a worker pointing an artifact
+# at a huge file must not be able to exhaust the orchestrator.
+MAX_ARTIFACT_TEXT_BYTES = 10 * 1024 * 1024
 
 NO_RUNNER_EXIT_CODE = 127
 NO_RUNNER_REASON = (
@@ -35,6 +40,38 @@ SANDBOX_UNAVAILABLE_EXIT_CODE = 125
 
 class VerificationError(RuntimeError):
     """Raised when acceptance commands are not permitted by server policy."""
+
+
+class ArtifactPathError(ValueError):
+    """An artifact path cannot be read as a file inside the task workspace."""
+
+
+class ArtifactOutsideWorkspace(ArtifactPathError):
+    """The path resolves outside the task's workspace directory."""
+
+
+class ArtifactNotFound(ArtifactPathError):
+    """The path does not exist or is not a regular file."""
+
+
+def resolve_artifact_path(artifact: Artifact, task: Task) -> Path:
+    """Resolve an artifact to a regular file inside the task's workspace.
+
+    Artifact paths are declared by workers, so they are untrusted input: the
+    containment check runs on the resolved path, which also rejects a symlink
+    inside the workspace that points outside it. A task without a workspace has
+    no readable artifacts at all.
+    """
+    workspace = (task.workspace_dir or "").strip()
+    if not workspace:
+        raise ArtifactOutsideWorkspace(f"task {task.id} has no workspace_dir")
+    root = Path(workspace).expanduser().resolve()
+    path = Path(artifact.path).expanduser().resolve()
+    if not path.is_relative_to(root):
+        raise ArtifactOutsideWorkspace(f"{artifact.path} escapes the task workspace")
+    if not path.is_file():
+        raise ArtifactNotFound(f"{artifact.path} is not a regular file")
+    return path
 
 
 @dataclass
@@ -190,7 +227,7 @@ class ResearchVerifier:
         if step.worker_role != "writer":
             return True
         for artifact in artifacts:
-            if await self._check(artifact):
+            if await self._check(task, artifact):
                 return True
         return False
 
@@ -203,15 +240,18 @@ class ResearchVerifier:
             or a.mime_type in ("text/markdown", "text/plain")
         ]
         for artifact in candidates:
-            if await self._check(artifact):
+            if await self._check(task, artifact):
                 return True
         return False
 
-    async def _check(self, artifact: Artifact) -> bool:
-        path = Path(artifact.path)
-        if not path.is_file():
+    async def _check(self, task: Task, artifact: Artifact) -> bool:
+        try:
+            path = resolve_artifact_path(artifact, task)
+            if path.stat().st_size > MAX_ARTIFACT_TEXT_BYTES:
+                return False
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except (ArtifactPathError, OSError):
             return False
-        content = path.read_text(encoding="utf-8", errors="replace")
         if not content.strip():
             return False
         if any(section not in content for section in self._required_sections):

@@ -121,7 +121,9 @@ async def test_code_verifier_step_gates_only_verifier_role(tmp_path: Path) -> No
 
 
 async def test_research_verifier_full_check(tmp_path: Path) -> None:
-    report = tmp_path / "report.md"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    report = workspace / "report.md"
     report.write_text(
         "# 调研报告\n\n正文内容 [1]\n\n## 结论\n结论内容\n\n## 参考\n[1] https://example.com/src\n",
         encoding="utf-8",
@@ -130,14 +132,14 @@ async def test_research_verifier_full_check(tmp_path: Path) -> None:
         task_id="t", name="report.md", path=str(report), mime_type="text/markdown"
     )
     verifier = ResearchVerifier()
-    task = Task(goal="g", scenario="research")
+    task = Task(goal="g", scenario="research", workspace_dir=str(workspace))
 
     assert await verifier.verify_task(task, PlanGraph(task_id="t"), [artifact])
 
 
 async def test_research_verifier_rejects_bad_reports(tmp_path: Path) -> None:
     verifier = ResearchVerifier()
-    task = Task(goal="g", scenario="research")
+    task = Task(goal="g", scenario="research", workspace_dir=str(tmp_path))
 
     missing = Artifact(task_id="t", name="report.md", path=str(tmp_path / "nope.md"))
     assert not await verifier.verify_task(task, PlanGraph(task_id="t"), [missing])
@@ -153,6 +155,64 @@ async def test_research_verifier_rejects_bad_reports(tmp_path: Path) -> None:
     assert not await verifier.verify_task(task, PlanGraph(task_id="t"), [art2])
 
 
+VALID_REPORT = "## 结论\nok\n## 参考\n[1] https://example.com/src\n"
+
+
+async def test_research_verifier_will_not_read_outside_the_workspace(tmp_path: Path) -> None:
+    """Artifact paths come from worker output; a valid report outside the task
+    workspace must be rejected unread, exactly like the download endpoint."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "elsewhere.md"
+    outside.write_text(VALID_REPORT, encoding="utf-8")
+    task = Task(goal="g", scenario="research", workspace_dir=str(workspace))
+    verifier = ResearchVerifier()
+
+    escaping = Artifact(task_id="t", name="report.md", path=str(outside))
+    assert not await verifier.verify_task(task, PlanGraph(task_id="t"), [escaping])
+
+    traversal = Artifact(
+        task_id="t", name="report.md", path=str(workspace / ".." / "elsewhere.md")
+    )
+    assert not await verifier.verify_task(task, PlanGraph(task_id="t"), [traversal])
+
+    no_workspace = Task(goal="g", scenario="research")
+    assert not await verifier.verify_task(no_workspace, PlanGraph(task_id="t"), [escaping])
+
+
+async def test_research_verifier_rejects_symlinks_pointing_outside(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = tmp_path / "secret.md"
+    target.write_text(VALID_REPORT, encoding="utf-8")
+    link = workspace / "report.md"
+    link.symlink_to(target)
+
+    task = Task(goal="g", scenario="research", workspace_dir=str(workspace))
+    artifact = Artifact(task_id="t", name="report.md", path=str(link))
+    assert not await ResearchVerifier().verify_task(task, PlanGraph(task_id="t"), [artifact])
+
+
+async def test_research_verifier_rejects_non_files_and_oversized_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spoon_agent.orchestrator import verifier as verifier_module
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    task = Task(goal="g", scenario="research", workspace_dir=str(workspace))
+    verifier = ResearchVerifier()
+
+    directory = Artifact(task_id="t", name="report.md", path=str(workspace))
+    assert not await verifier.verify_task(task, PlanGraph(task_id="t"), [directory])
+
+    big = workspace / "report.md"
+    big.write_text(VALID_REPORT, encoding="utf-8")
+    monkeypatch.setattr(verifier_module, "MAX_ARTIFACT_TEXT_BYTES", 8)
+    artifact = Artifact(task_id="t", name="report.md", path=str(big))
+    assert not await verifier.verify_task(task, PlanGraph(task_id="t"), [artifact])
+
+
 async def test_scenario_verifier_dispatch(tmp_path: Path) -> None:
     code_runner = FakeRunner({"pytest -q": 0, "ruff check .": 0})
     verifier = ScenarioVerifier(code=CodeVerifier(runner=code_runner))
@@ -163,7 +223,7 @@ async def test_scenario_verifier_dispatch(tmp_path: Path) -> None:
 
     report = tmp_path / "report.md"
     report.write_text("## 结论\nc\n## 参考\nhttps://e.com", encoding="utf-8")
-    research_task = Task(goal="g", scenario="deep_research")
+    research_task = Task(goal="g", scenario="deep_research", workspace_dir=str(tmp_path))
     art = Artifact(task_id="y", name="report.md", path=str(report))
     assert await verifier.verify_task(research_task, PlanGraph(task_id="y"), [art])
 

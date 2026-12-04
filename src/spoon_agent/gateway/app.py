@@ -6,7 +6,6 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
@@ -21,6 +20,11 @@ from spoon_agent.orchestrator.base import Planner, Verifier
 from spoon_agent.orchestrator.dag_scheduler import DAGScheduler
 from spoon_agent.orchestrator.hitl import VALID_ACTIONS, HitlCoordinator
 from spoon_agent.orchestrator.linear import TERMINAL_EVENT_TYPES, LinearTaskRunner
+from spoon_agent.orchestrator.verifier import (
+    ArtifactNotFound,
+    ArtifactOutsideWorkspace,
+    resolve_artifact_path,
+)
 from spoon_agent.state.base import EventBus, StateStore
 from spoon_agent.worker.harness_adapter import HarnessWorkerAdapter
 from spoon_agent.worker.runner import WorkerRunner
@@ -248,12 +252,16 @@ def create_app(
         if artifact is None or artifact.task_id != task_id:
             raise HTTPException(status_code=404, detail="artifact not found")
         task = await state.get_task(task_id)
-        root = Path(task.workspace_dir or ".").resolve() if task else Path(".").resolve()
-        path = Path(artifact.path).resolve()
-        if not path.is_relative_to(root):
-            raise HTTPException(status_code=403, detail="artifact path escapes task workspace")
-        if not path.is_file():
-            raise HTTPException(status_code=404, detail="artifact file missing on disk")
+        if task is None:
+            raise HTTPException(status_code=404, detail="task not found")
+        try:
+            path = resolve_artifact_path(artifact, task)
+        except ArtifactOutsideWorkspace as exc:
+            raise HTTPException(
+                status_code=403, detail="artifact path escapes task workspace"
+            ) from exc
+        except ArtifactNotFound as exc:
+            raise HTTPException(status_code=404, detail="artifact file missing on disk") from exc
         return FileResponse(path, media_type=artifact.mime_type, filename=artifact.name)
 
     @app.get("/api/tasks/{task_id}/events")
