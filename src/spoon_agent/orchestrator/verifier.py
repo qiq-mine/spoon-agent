@@ -14,16 +14,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS
 from spoon_agent.models.domain import Artifact, PlanGraph, Step, Task
 from spoon_agent.worker.sandbox import resolve_docker_backend
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_REQUIRED_SECTIONS = ["## 结论", "## 参考"]
 CITATION_PATTERN = re.compile(r"https?://\S+|\[\d+\]")
@@ -37,6 +41,79 @@ NO_RUNNER_REASON = (
     "executed on the gateway host, so this task cannot be verified"
 )
 SANDBOX_UNAVAILABLE_EXIT_CODE = 125
+# A failed acceptance command's output is kept only as far as it stays useful in
+# an event payload and a log line; pytest tracebacks run to megabytes.
+MAX_DIAGNOSTIC_OUTPUT = 2000
+
+FailureKind = Literal["command_failed", "sandbox_unavailable", "no_runner", "deliverable"]
+# An infrastructure fault: the deliverable was never judged, so "code is wrong"
+# and "verification could not run" must not look alike to an operator.
+INFRASTRUCTURE_KINDS = frozenset({"sandbox_unavailable", "no_runner"})
+
+
+@dataclass(frozen=True)
+class VerificationFailure:
+    """Why one verification said no: the command, its exit code and its output."""
+
+    kind: FailureKind
+    reason: str
+    command: str | None = None
+    exit_code: int | None = None
+    output: str = ""
+
+    @property
+    def infrastructure(self) -> bool:
+        return self.kind in INFRASTRUCTURE_KINDS
+
+    def as_payload(self) -> dict[str, Any]:
+        """Event payload fragment, so consumers need no access to server logs."""
+        detail: dict[str, Any] = {"kind": self.kind, "reason": self.reason}
+        if self.command is not None:
+            detail["command"] = self.command
+        if self.exit_code is not None:
+            detail["exit_code"] = self.exit_code
+        if self.output:
+            detail["output"] = self.output
+        return {"verification": detail}
+
+
+_FAILURE: ContextVar[VerificationFailure | None] = ContextVar(
+    "spoon_agent_verification_failure", default=None
+)
+
+
+def record_verification_failure(failure: VerificationFailure) -> None:
+    """Publish why verification failed to the caller in the same context.
+
+    `verify_*` returns a bool, a protocol the scheduler, both verifiers and many
+    tests depend on. A ContextVar carries the detail alongside it without
+    widening that signature, and because every step runs in its own asyncio task
+    — each with its own copy of the context — concurrent tasks cannot see each
+    other's failure.
+    """
+    _FAILURE.set(failure)
+    log = logger.error if failure.infrastructure else logger.warning
+    log(
+        "verification failed (%s): %s | exit_code=%s | output: %s",
+        failure.kind, failure.reason, failure.exit_code, failure.output or "(empty)",
+    )
+
+
+def last_verification_failure() -> VerificationFailure | None:
+    return _FAILURE.get()
+
+
+def clear_verification_failure() -> None:
+    _FAILURE.set(None)
+
+
+def _truncate_output(output: str) -> str:
+    if len(output) <= MAX_DIAGNOSTIC_OUTPUT:
+        return output
+    # The tail is what a failing test run ends with, so keep that half.
+    head = output[: MAX_DIAGNOSTIC_OUTPUT // 2]
+    tail = output[-MAX_DIAGNOSTIC_OUTPUT // 2 :]
+    return f"{head}\n... truncated {len(output) - MAX_DIAGNOSTIC_OUTPUT} chars ...\n{tail}"
 
 
 class VerificationError(RuntimeError):
@@ -79,6 +156,9 @@ def resolve_artifact_path(artifact: Artifact, task: Task) -> Path:
 class CommandResult:
     exit_code: int
     output: str
+    # False when the command never reached a shell: the sentinel exit codes below
+    # then describe our own failure, not the program's.
+    executed: bool = True
 
 
 class CommandRunner(Protocol):
@@ -91,7 +171,9 @@ class UnavailableCommandRunner:
     """Default runner: reports failure rather than touching the host shell."""
 
     async def run(self, command: str, cwd: str) -> CommandResult:
-        return CommandResult(exit_code=NO_RUNNER_EXIT_CODE, output=NO_RUNNER_REASON)
+        return CommandResult(
+            exit_code=NO_RUNNER_EXIT_CODE, output=NO_RUNNER_REASON, executed=False
+        )
 
 
 class SandboxCommandRunner:
@@ -126,6 +208,7 @@ class SandboxCommandRunner:
             return CommandResult(
                 exit_code=SANDBOX_UNAVAILABLE_EXIT_CODE,
                 output=f"sandbox unavailable, command was not executed: {exc}",
+                executed=False,
             )
         try:
             response = await asyncio.to_thread(backend.execute, command, timeout=self._timeout)
@@ -133,6 +216,7 @@ class SandboxCommandRunner:
             return CommandResult(
                 exit_code=SANDBOX_UNAVAILABLE_EXIT_CODE,
                 output=f"command could not be executed in the sandbox: {exc}",
+                executed=False,
             )
         finally:
             # Detach the wrapper; the named container stays up for later steps.
@@ -212,8 +296,39 @@ class CodeVerifier:
         for command in self._commands(task):
             result = await self._runner.run(command, cwd)
             if result.exit_code != 0:
+                record_verification_failure(command_failure(task, command, result))
                 return False
         return True
+
+
+def command_failure(task: Task, command: str, result: CommandResult) -> VerificationFailure:
+    """Describe one failing acceptance command well enough to debug it remotely.
+
+    `executed=False` is only ever set by this module's runners, so the sentinel
+    codes cannot be confused with a command that really ran and failed with 125
+    or 127 inside the sandbox — which is exactly how a missing `pytest` binary
+    once looked like a code defect.
+    """
+    output = _truncate_output(result.output)
+    if result.executed:
+        return VerificationFailure(
+            kind="command_failed",
+            reason=f"acceptance command exited {result.exit_code}: {command}",
+            command=command,
+            exit_code=result.exit_code,
+            output=output,
+        )
+    if result.exit_code == NO_RUNNER_EXIT_CODE:
+        reason = f"no sandbox command runner is configured, so {command!r} was never executed"
+    else:
+        reason = f"the task sandbox is unavailable, so {command!r} was never executed"
+    return VerificationFailure(
+        kind="no_runner" if result.exit_code == NO_RUNNER_EXIT_CODE else "sandbox_unavailable",
+        reason=f"{reason}; task {task.id} cannot be verified",
+        command=command,
+        exit_code=result.exit_code,
+        output=output,
+    )
 
 
 class ResearchVerifier:
@@ -227,10 +342,7 @@ class ResearchVerifier:
     async def verify_step(self, task: Task, step: Step, artifacts: list[Artifact]) -> bool:
         if step.worker_role != "writer":
             return True
-        for artifact in artifacts:
-            if await self._check(task, artifact):
-                return True
-        return False
+        return self._verify_any(task, artifacts, f"step {step.id} declared no report artifact")
 
     async def verify_task(self, task: Task, plan: PlanGraph, artifacts: list[Artifact]) -> bool:
         report_names = task.metadata.get("report_names", ["report"])
@@ -240,24 +352,48 @@ class ResearchVerifier:
             if any(name in a.name.lower() for name in report_names)
             or a.mime_type in ("text/markdown", "text/plain")
         ]
-        for artifact in candidates:
-            if await self._check(task, artifact):
+        return self._verify_any(task, candidates, "no artifact looks like a report")
+
+    def _verify_any(self, task: Task, artifacts: Sequence[Artifact], empty_reason: str) -> bool:
+        problems: list[str] = []
+        for artifact in artifacts:
+            problem = self._problem(task, artifact)
+            if problem is None:
                 return True
+            problems.append(f"{artifact.name}: {problem}")
+        record_verification_failure(
+            VerificationFailure(
+                kind="deliverable",
+                reason="; ".join(problems) if problems else empty_reason,
+            )
+        )
         return False
 
-    async def _check(self, task: Task, artifact: Artifact) -> bool:
+    def _problem(self, task: Task, artifact: Artifact) -> str | None:
+        """Why this artifact is not an acceptable report; None when it is one."""
         try:
             path = resolve_artifact_path(artifact, task)
-            if path.stat().st_size > MAX_ARTIFACT_TEXT_BYTES:
-                return False
+        except ArtifactOutsideWorkspace as exc:
+            return f"path escapes the task workspace ({exc})"
+        except ArtifactNotFound as exc:
+            return f"not a regular file ({exc})"
+        except OSError as exc:
+            return f"cannot be read ({exc})"
+        try:
+            size = path.stat().st_size
+            if size > MAX_ARTIFACT_TEXT_BYTES:
+                return f"too large to verify ({size} bytes)"
             content = path.read_text(encoding="utf-8", errors="replace")
-        except (ArtifactPathError, OSError):
-            return False
+        except OSError as exc:
+            return f"cannot be read ({exc})"
         if not content.strip():
-            return False
-        if any(section not in content for section in self._required_sections):
-            return False
-        return bool(CITATION_PATTERN.search(content))
+            return "is empty"
+        missing = [s for s in self._required_sections if s not in content]
+        if missing:
+            return f"missing required sections {missing}"
+        if not CITATION_PATTERN.search(content):
+            return "carries no traceable citation"
+        return None
 
 
 class ScenarioVerifier:

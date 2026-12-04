@@ -20,6 +20,7 @@ from spoon_agent.models.domain import (
 )
 from spoon_agent.orchestrator.base import Planner, Verifier
 from spoon_agent.orchestrator.planner import PlanningError
+from spoon_agent.orchestrator.verifier import clear_verification_failure, last_verification_failure
 from spoon_agent.state.base import EventBus, StateStore
 from spoon_agent.worker.runner import (
     HITL_RESOLVED_EVENT,
@@ -27,6 +28,21 @@ from spoon_agent.worker.runner import (
     WorkerRunner,
 )
 from spoon_agent.worker.sandbox import SandboxReclaimer
+
+
+def _verification_payload(fallback: str) -> dict[str, Any]:
+    """The failure event for a verifier that just said no.
+
+    `verify_*` returns a bool, so on its own a rejection reaches the API as
+    "verification failed" — no command, no exit code, no output. The verifier
+    records what actually went wrong in this context; forwarding it means the
+    reason is in `task.failed`/`step.failed` instead of only in server logs, and
+    an infrastructure fault stays distinguishable from failing code.
+    """
+    failure = last_verification_failure()
+    if failure is None:
+        return {"error": fallback}
+    return {"error": failure.reason, **failure.as_payload()}
 
 
 class DAGScheduler:
@@ -99,10 +115,11 @@ class DAGScheduler:
                     await self._state.save_task(task)
                     await self._publish(task.id, "task.verifying", {})
                     artifacts = await self._state.list_artifacts(task.id)
+                    clear_verification_failure()
                     if not await self._verifier.verify_task(task, plan, artifacts):
                         return await self._finish(
                             task, plan, TaskStatus.FAILED, "task.failed",
-                            {"error": "task-level verification failed"},
+                            _verification_payload("task-level verification failed"),
                         )
                 return await self._finish(task, plan, TaskStatus.COMPLETED, "task.completed")
 
@@ -225,12 +242,14 @@ class DAGScheduler:
             artifacts = [
                 a for a in await self._state.list_artifacts(task.id) if a.step_id == step.id
             ]
+            clear_verification_failure()
             if not await self._verifier.verify_step(task, step, artifacts):
+                payload = _verification_payload("verification failed")
                 step.status = StepStatus.FAILED
-                step.error = "verification failed"
-                await self._publish(
-                    task.id, "step.failed", {"error": step.error}, step_id=step.id
-                )
+                # step.error is persisted on the plan and becomes the task-level
+                # error when the plan stalls, so the reason survives both paths.
+                step.error = str(payload["error"])
+                await self._publish(task.id, "step.failed", payload, step_id=step.id)
                 return
 
         step.status = StepStatus.COMPLETED
