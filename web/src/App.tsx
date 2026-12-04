@@ -6,9 +6,9 @@ import {
 import type { DataNode } from 'antd/es/tree';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArtifactInfo, TaskEvent, TaskEventStream, TaskInfo, TERMINAL_EVENTS,
-  artifactContentUrl, cancelTask, createTask, getTask, listArtifacts,
-  listTasks, resolveHitl,
+  ARTIFACT_REFRESH_EVENTS, ArtifactInfo, TASK_REFRESH_EVENTS, TaskEvent,
+  TaskEventStream, TaskInfo, TERMINAL_EVENTS, artifactContentUrl, cancelTask,
+  createTask, getTask, listArtifacts, listTasks, resolveHitl,
 } from './api';
 
 const { Sider, Header, Content } = Layout;
@@ -199,13 +199,16 @@ export default function Workbench() {
         if (seenSeqs.has(ev.seq)) return;
         seenSeqs.add(ev.seq);
         setEvents((prev) => [...prev, ev]);
-        if (TERMINAL_EVENTS.has(ev.event_type)) {
-          void getTask(taskId).then(setTask).catch(() => undefined);
+        // Artifacts land mid-run, so waiting for a terminal event left the
+        // drawer empty for the whole execution.
+        if (ARTIFACT_REFRESH_EVENTS.has(ev.event_type)) {
           void listArtifacts(taskId).then(setArtifacts).catch(() => undefined);
-          void refreshTasks();
         }
-        if (['step.started', 'step.completed', 'step.failed', 'task.replanning'].includes(ev.event_type)) {
+        if (TASK_REFRESH_EVENTS.has(ev.event_type) || TERMINAL_EVENTS.has(ev.event_type)) {
           void getTask(taskId).then(setTask).catch(() => undefined);
+        }
+        if (TERMINAL_EVENTS.has(ev.event_type)) {
+          void refreshTasks();
         }
       },
       undefined,

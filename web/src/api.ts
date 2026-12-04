@@ -79,15 +79,31 @@ export const listArtifacts = (taskId: string) =>
 export const artifactContentUrl = (taskId: string, artifactId: string) =>
   `${BASE}/tasks/${taskId}/artifacts/${artifactId}/content`;
 
+// The gateway sends every event as a *named* SSE event (`event: <type>`), which
+// the browser delivers only to a listener registered under that exact name; a
+// type missing here is dropped silently. tests/unit/test_web_event_contract.py
+// keeps this list equal to the set the backend publishes.
 const KNOWN_EVENT_TYPES = [
-  'task.created', 'task.planning', 'task.started', 'task.replanning',
+  'task.created', 'task.planning', 'task.started', 'task.verifying', 'task.replanning',
   'task.completed', 'task.failed', 'task.cancelled', 'task.cancel_requested',
-  'step.started', 'step.completed', 'step.failed', 'step.retrying', 'step.timeout',
-  'step.result', 'worker.token', 'worker.message', 'worker.tool_call',
-  'worker.tool_result', 'worker.error', 'hitl.requested', 'hitl.resolved',
+  'step.started', 'step.completed', 'step.failed', 'step.cancelled',
+  'step.retrying', 'step.timeout', 'step.result',
+  'artifact.created',
+  'worker.token', 'worker.message', 'worker.reasoning', 'worker.tool_call',
+  'worker.tool_result', 'worker.usage', 'worker.custom', 'worker.error',
+  'hitl.requested', 'hitl.resolved',
 ];
 
 export const TERMINAL_EVENTS = new Set(['task.completed', 'task.failed', 'task.cancelled']);
+
+/** Events that move the task snapshot or the plan tree, so the task is re-fetched. */
+export const TASK_REFRESH_EVENTS = new Set([
+  'step.started', 'step.completed', 'step.failed', 'step.cancelled',
+  'task.replanning', 'task.verifying',
+]);
+
+/** Events after which the artifact list is stale; terminal events included. */
+export const ARTIFACT_REFRESH_EVENTS = new Set(['artifact.created', ...TERMINAL_EVENTS]);
 
 /** EventSource wrapper that resumes with after_seq on disconnect. */
 export class TaskEventStream {
