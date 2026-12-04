@@ -86,7 +86,8 @@ def create_app(
             app.state.coordinator = coordinator
         if worker is None:
             app.state.worker = HarnessWorkerAdapter(
-                state, hitl_handler=app.state.coordinator.request_decision
+                state, endpoint=cfg.endpoint(),
+                hitl_handler=app.state.coordinator.request_decision,
             )
         else:
             app.state.worker = worker

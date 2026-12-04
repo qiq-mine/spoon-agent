@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS
+from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS, ModelEndpoint
 from spoon_agent.observability.langfuse_hook import LangfuseTracer, TracedEventBus
 from spoon_agent.state.base import EventBus, StateStore
 
@@ -26,9 +27,13 @@ class Settings(BaseModel):
     langfuse_host: str = ""
     max_concurrency: int = 4
     verify_commands: list[str] = Field(default_factory=lambda: list(DEFAULT_VERIFY_COMMANDS))
+    model_base_url: str = ""
+    model_api_key: str = ""
+    model_id: str = ""
+    provider_id: str = "spoon"
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         return cls(
             state_backend=os.environ.get("SPOON_STATE_BACKEND", "sqlite"),  # type: ignore[arg-type]
             event_backend=os.environ.get("SPOON_EVENT_BACKEND", "sqlite"),  # type: ignore[arg-type]
@@ -43,7 +48,55 @@ class Settings(BaseModel):
             langfuse_host=os.environ.get("LANGFUSE_HOST", ""),
             max_concurrency=int(os.environ.get("SPOON_MAX_CONCURRENCY", "4")),
             verify_commands=_split_commands(os.environ.get("SPOON_VERIFY_COMMANDS")),
+            model_base_url=_first_env("SPOON_MODEL_BASE_URL", "BASE_URL"),
+            model_api_key=_first_env("SPOON_MODEL_API_KEY", "API_KEY"),
+            model_id=_first_env("SPOON_MODEL_ID", "MODEL_ID"),
+            provider_id=os.environ.get("SPOON_MODEL_PROVIDER_ID", "spoon"),
         )
+
+    def endpoint(self) -> ModelEndpoint | None:
+        """OpenAI-compatible endpoint for planner and worker model calls.
+
+        None unless all three of base url, api key and model id are configured;
+        callers must then run without an LLM rather than guess one.
+        """
+        if not (self.model_base_url and self.model_api_key and self.model_id):
+            return None
+        return ModelEndpoint(
+            base_url=self.model_base_url,
+            api_key=self.model_api_key,
+            model=self.model_id,
+            provider_id=self.provider_id,
+        )
+
+
+def load_env_file(env_file: str | Path | None) -> None:
+    """Put KEY=VALUE pairs from a dotenv file into the environment.
+
+    Variables already set in the process win, so real deployment config is never
+    overridden by a stale file. Values are not logged or echoed.
+    """
+    if env_file is None:
+        return
+    path = Path(env_file).expanduser()
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().removeprefix("export ").strip()
+        if key and key not in os.environ:
+            os.environ[key] = value.strip().strip("'\"")
+
+
+def _first_env(*names: str) -> str:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return ""
 
 
 def _split_commands(raw: str | None) -> list[str]:

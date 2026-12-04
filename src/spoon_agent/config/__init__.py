@@ -6,7 +6,13 @@ from spoon_agent.config.profiles import (
     WorkerProfile,
     docker_backend_spec,
 )
-from spoon_agent.config.settings import Settings, build_bus, build_state, maybe_trace
+from spoon_agent.config.settings import (
+    Settings,
+    build_bus,
+    build_state,
+    load_env_file,
+    maybe_trace,
+)
 
 __all__ = [
     "DEFAULT_PROFILES",
@@ -18,5 +24,6 @@ __all__ = [
     "build_bus",
     "build_state",
     "docker_backend_spec",
+    "load_env_file",
     "maybe_trace",
 ]
