@@ -150,6 +150,12 @@ class PostgresStateStore:
                         json.dumps(step.depends_on), step.model_dump_json(),
                     ),
                 )
+            # A replan drops the failed step and any pending step it replaced;
+            # their rows must go too, or the table keeps nodes no plan has.
+            await self.conn.execute(
+                "DELETE FROM steps WHERE task_id = %s AND step_id <> ALL(%s)",
+                (plan.task_id, [step.id for step in plan.steps]),
+            )
 
     async def get_plan(self, task_id: str) -> PlanGraph | None:
         cursor = await self.conn.execute("SELECT data FROM plans WHERE task_id = %s", (task_id,))

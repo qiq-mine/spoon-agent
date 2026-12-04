@@ -84,6 +84,52 @@ async def test_plan_and_steps_roundtrip(store: SqliteStateStore) -> None:
     assert rows == {"s1": "completed", "s2": "pending"}
 
 
+async def test_replanned_steps_are_deleted_from_the_steps_table(
+    store: SqliteStateStore,
+) -> None:
+    """A replan keeps completed steps and adds replacements; the dropped step's
+    row must not survive, or the table describes a plan that no longer exists."""
+    await store.save_plan(
+        PlanGraph(
+            task_id="task_y",
+            steps=[
+                Step(id="s1", title="one", goal="g1", status=StepStatus.COMPLETED),
+                Step(id="bad", title="two", goal="g2", status=StepStatus.FAILED),
+            ],
+        )
+    )
+    await store.save_plan(PlanGraph(task_id="task_z", steps=[Step(id="keep", title="k", goal="g")]))
+
+    await store.save_plan(
+        PlanGraph(
+            task_id="task_y",
+            version=2,
+            replans_used=1,
+            steps=[
+                Step(id="s1", title="one", goal="g1", status=StepStatus.COMPLETED),
+                Step(id="fix", title="recovery", goal="g3"),
+            ],
+        )
+    )
+
+    cursor = await store.db.execute("SELECT task_id, step_id FROM steps ORDER BY task_id")
+    assert {(r["task_id"], r["step_id"]) for r in await cursor.fetchall()} == {
+        ("task_y", "s1"),
+        ("task_y", "fix"),
+        ("task_z", "keep"),
+    }
+
+
+async def test_saving_an_empty_plan_clears_its_steps(store: SqliteStateStore) -> None:
+    await store.save_plan(
+        PlanGraph(task_id="task_e", steps=[Step(id="s1", title="t", goal="g")])
+    )
+    await store.save_plan(PlanGraph(task_id="task_e", version=2, steps=[]))
+
+    cursor = await store.db.execute("SELECT step_id FROM steps WHERE task_id = 'task_e'")
+    assert await cursor.fetchall() == []
+
+
 async def test_artifacts_roundtrip(store: SqliteStateStore) -> None:
     a1 = Artifact(task_id="task_a", step_id="s1", name="report.md", path="/tmp/report.md")
     a2 = Artifact(task_id="task_a", name="data.json", path="/tmp/data.json")

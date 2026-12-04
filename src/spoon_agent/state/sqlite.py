@@ -210,6 +210,19 @@ class SqliteStateStore:
                         step.model_dump_json(),
                     ),
                 )
+            # A replan drops the failed step and any pending step it replaced;
+            # their rows must go too, or the table keeps nodes no plan has.
+            ids = [step.id for step in plan.steps]
+            if ids:
+                placeholders = ", ".join("?" * len(ids))
+                await self.db.execute(
+                    f"DELETE FROM steps WHERE task_id = ? AND step_id NOT IN ({placeholders})",
+                    (plan.task_id, *ids),
+                )
+            else:
+                await self.db.execute(
+                    "DELETE FROM steps WHERE task_id = ?", (plan.task_id,)
+                )
 
     async def get_plan(self, task_id: str) -> PlanGraph | None:
         cursor = await self.db.execute("SELECT data FROM plans WHERE task_id = ?", (task_id,))

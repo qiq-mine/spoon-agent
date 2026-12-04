@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from spoon_agent.models.domain import PlanGraph, Step, Task
+from spoon_agent.models.domain import PlanGraph, Step, StepStatus, Task
 from spoon_agent.state.postgres import _SCHEMA_STATEMENTS, PostgresStateStore
 
 
@@ -133,10 +133,14 @@ async def test_save_plan_writes_plan_and_steps_in_one_transaction(
     await store.save_plan(plan)
 
     assert conn.calls == ["BEGIN", "COMMIT"]
-    assert [sql.split()[2] for sql, _ in conn.executed] == ["plans", "steps", "steps"]
-    assert all("ON CONFLICT" in sql for sql, _ in conn.executed)
+    assert [sql.split()[2] for sql, _ in conn.executed] == ["plans", "steps", "steps", "steps"]
+    assert all("ON CONFLICT" in sql for sql, _ in conn.executed[:3])
     assert conn.executed[1][1][1] == "a"
     assert conn.executed[2][1][1] == "b"
+    # Steps dropped by a replan are deleted in the same transaction.
+    delete_sql, delete_params = conn.executed[3]
+    assert delete_sql.startswith("DELETE FROM steps")
+    assert delete_params == ("t1", ["a", "b"])
 
 
 async def test_save_plan_rolls_back_when_a_step_write_fails(
@@ -171,5 +175,32 @@ async def test_roundtrip_against_a_real_postgres(tmp_path: Path) -> None:
         await store.save_plan(plan)
         fetched = await store.get_plan(task.id)
         assert fetched is not None and [s.id for s in fetched.steps] == ["s1"]
+
+        await store.save_plan(
+            PlanGraph(
+                task_id=task.id,
+                steps=[
+                    Step(id="s1", title="t", goal="g", status=StepStatus.COMPLETED),
+                    Step(id="bad", title="b", goal="g", status=StepStatus.FAILED),
+                ],
+            )
+        )
+        await store.save_plan(
+            PlanGraph(
+                task_id=task.id,
+                version=2,
+                replans_used=1,
+                steps=[
+                    Step(id="s1", title="t", goal="g", status=StepStatus.COMPLETED),
+                    Step(id="fix", title="f", goal="g"),
+                ],
+            )
+        )
+        cursor = await store.conn.execute(
+            "SELECT step_id FROM steps WHERE task_id = %s", (task.id,)
+        )
+        rows = await cursor.fetchall()
+        ids = sorted(r["step_id"] if isinstance(r, dict) else r[0] for r in rows)
+        assert ids == ["fix", "s1"]
     finally:
         await store.aclose()
