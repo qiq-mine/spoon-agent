@@ -7,7 +7,6 @@ replay followed by blocking XREAD for live tailing.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -21,19 +20,30 @@ def _stream_key(task_id: str) -> str:
     return f"spoon:events:{task_id}"
 
 
+def _seq_of(entry_id: str) -> int:
+    return int(entry_id.split("-")[0])
+
+
 def _entry_to_event(entry_id: str, fields: dict) -> Event:
     data = json.loads(fields["data"])
-    data["seq"] = int(entry_id.split("-")[0])
+    data["seq"] = _seq_of(entry_id)
     return Event.model_validate(data)
 
 
 class RedisEventBus:
     """EventBus implementation for multi-instance API/worker deployments."""
 
-    def __init__(self, redis_url: str = "redis://localhost:6379/0", block_ms: int = 5000) -> None:
+    def __init__(
+        self,
+        redis_url: str = "redis://localhost:6379/0",
+        block_ms: int = 5000,
+        read_count: int = 256,
+        client: Any = None,
+    ) -> None:
         self._url = redis_url
         self._block_ms = block_ms
-        self._redis: Any = None
+        self._read_count = read_count
+        self._redis: Any = client
 
     async def init(self) -> None:
         if self._redis is None:
@@ -66,22 +76,26 @@ class RedisEventBus:
         key = _stream_key(task_id)
         redis = self.redis
         block_ms = self._block_ms
+        read_count = self._read_count
 
         async def _stream() -> AsyncIterator[Event]:
-            cursor = f"({after_seq}-0"
+            last_seq = after_seq
             while True:
-                entries = await redis.xrange(key, min=cursor, count=256)
+                # Entry ids are "<seq>-0". XRANGE bounds are inclusive, so the
+                # replay cursor always asks for the seq after the last one
+                # delivered; reusing the delivered id here would re-emit it
+                # forever and never reach the blocking read below.
+                entries = await redis.xrange(key, min=f"{last_seq + 1}-0", count=read_count)
                 for entry_id, fields in entries:
-                    cursor = entry_id
+                    last_seq = _seq_of(entry_id)
                     yield _entry_to_event(entry_id, fields)
-                if not entries:
-                    result = await redis.xread({key: cursor}, block=block_ms, count=256)
-                    if not result:
-                        # Idle tick: allow cooperative cancellation while waiting.
-                        await asyncio.sleep(0)
-                    for _, messages in result or []:
-                        for entry_id, fields in messages:
-                            cursor = entry_id
-                            yield _entry_to_event(entry_id, fields)
+                if entries:
+                    continue
+                # XREAD excludes the id it is given, so the same cursor works.
+                result = await redis.xread({key: f"{last_seq}-0"}, block=block_ms, count=read_count)
+                for _, messages in result or []:
+                    for entry_id, fields in messages:
+                        last_seq = _seq_of(entry_id)
+                        yield _entry_to_event(entry_id, fields)
 
         return _stream()
