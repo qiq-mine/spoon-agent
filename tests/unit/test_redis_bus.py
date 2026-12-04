@@ -58,12 +58,16 @@ class FakeRedis:
                 break
         return out
 
-    async def xread(self, streams: dict[str, str], block: int | None = None, count: int | None = None):
+    async def xread(
+        self, streams: dict[str, str], block: int | None = None, count: int | None = None
+    ):
         self.xread_calls += 1
         for key, last_id in streams.items():
             # Redis rejects the exclusive form here: "(" is XRANGE-only syntax.
             if last_id.startswith("("):
-                raise ValueError(f"Invalid stream ID specified as stream command argument: {last_id}")
+                raise ValueError(
+                    f"Invalid stream ID specified as stream command argument: {last_id}"
+                )
             if self.block_forever:
                 await asyncio.sleep(3600)
             low = _id_tuple(last_id) if last_id not in ("$", "0", "0-0") else (0, 0)

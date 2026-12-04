@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -11,7 +10,7 @@ import httpx
 import pytest
 
 from spoon_agent.gateway.app import create_app
-from spoon_agent.models.domain import Artifact, Event, Step, Task
+from spoon_agent.models.domain import Artifact
 from spoon_agent.orchestrator.hitl import HitlCoordinator
 from spoon_agent.state.sqlite import SqliteEventBus, SqliteStateStore
 from spoon_agent.worker.harness_adapter import HarnessWorkerAdapter
@@ -135,8 +134,10 @@ async def test_hitl_unknown_request_and_bad_action(deps) -> None:
                 json={"request_id": "hitl_nope", "action": "explode"},
             )
             assert resp.status_code == 422
-            assert (await client.post("/api/tasks/nope/hitl",
-                                      json={"request_id": "x", "action": "approve"})).status_code == 404
+            missing = await client.post(
+                "/api/tasks/nope/hitl", json={"request_id": "x", "action": "approve"}
+            )
+            assert missing.status_code == 404
 
 
 async def test_artifact_list_and_content_with_traversal_guard(deps) -> None:
@@ -154,7 +155,8 @@ async def test_artifact_list_and_content_with_traversal_guard(deps) -> None:
             good = Artifact(
                 task_id=task_id, name="report.md", path=str(report), mime_type="text/markdown"
             )
-            evil = Artifact(task_id=task_id, name="passwd", path=str(workspace / ".." / ".." / "etc" / "passwd"))
+            escaping = workspace / ".." / ".." / "etc" / "passwd"
+            evil = Artifact(task_id=task_id, name="passwd", path=str(escaping))
             other = Artifact(task_id="other_task", name="x", path=str(report))
             for a in (good, evil, other):
                 await state.save_artifact(a)

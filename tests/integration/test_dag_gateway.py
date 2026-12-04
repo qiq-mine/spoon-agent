@@ -24,7 +24,10 @@ class StubPlanner:
                 Step(id="s1", title="root", goal="g", worker_role="researcher"),
                 Step(id="s2", title="left", goal="g", worker_role="coder", depends_on=["s1"]),
                 Step(id="s3", title="right", goal="g", worker_role="coder", depends_on=["s1"]),
-                Step(id="s4", title="join", goal="g", worker_role="writer", depends_on=["s2", "s3"]),
+                Step(
+                    id="s4", title="join", goal="g", worker_role="writer",
+                    depends_on=["s2", "s3"],
+                ),
             ],
         )
 

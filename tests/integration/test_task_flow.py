@@ -71,7 +71,9 @@ def parse_sse(body: str) -> list[dict]:
     return events
 
 
-async def wait_for_status(client: httpx.AsyncClient, task_id: str, statuses: set[str], timeout: float = 5.0) -> dict:
+async def wait_for_status(
+    client: httpx.AsyncClient, task_id: str, statuses: set[str], timeout: float = 5.0
+) -> dict:
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         resp = await client.get(f"/api/tasks/{task_id}")
@@ -88,7 +90,9 @@ async def test_task_lifecycle_and_sse_stream(deps) -> None:
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post("/api/tasks", json={"goal": "say hello", "scenario": "general"})
+            resp = await client.post(
+                "/api/tasks", json={"goal": "say hello", "scenario": "general"}
+            )
             assert resp.status_code == 201
             task_id = resp.json()["id"]
 

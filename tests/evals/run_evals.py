@@ -147,7 +147,8 @@ def run_suite(base_url: str, suite: str, timeout: float) -> list[dict]:
         )
         score["task_id"] = task_id
         results.append(score)
-        print(f"[{suite}] {case['id']}: {'PASS' if score['passed'] else 'FAIL'} {score['reasons']}", flush=True)
+        verdict = "PASS" if score["passed"] else "FAIL"
+        print(f"[{suite}] {case['id']}: {verdict} {score['reasons']}", flush=True)
     return results
 
 
@@ -168,7 +169,9 @@ def main() -> int:
     summary = {"total": len(results), "passed": passed, "results": results}
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if args.out:
-        Path(args.out).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        Path(args.out).write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
     return 0 if passed == len(results) else 1
 
 

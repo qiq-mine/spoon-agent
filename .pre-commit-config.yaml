@@ -1,0 +1,14 @@
+# Lint gate. `ruff check .` sat red with 17 errors and nobody noticed, because
+# nothing ran it (issue #25) — and `ruff check .` is one of this project's own
+# default acceptance commands, so a dirty tree also fails every code task it
+# verifies. Local hook: no hook repository to download, it runs the ruff that
+# `pip install -e ".[dev]"` already put on PATH.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: ruff check --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true

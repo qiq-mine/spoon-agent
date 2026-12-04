@@ -20,6 +20,7 @@
 
 ```bash
 pip install -e ".[dev]"
+pre-commit install   # 提交前自动跑 ruff check，见 .pre-commit-config.yaml
 pytest
 spoon-agent serve --help
 ```

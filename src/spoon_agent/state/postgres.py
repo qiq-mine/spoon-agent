@@ -67,6 +67,11 @@ CREATE INDEX IF NOT EXISTS idx_hitl_task ON hitl_requests(task_id);
 _SCHEMA_STATEMENTS = tuple(s.strip() for s in _SCHEMA.split(";") if s.strip())
 
 
+def _decode_json(value: Any) -> Any:
+    """psycopg hands back JSONB as a dict; a text column arrives as a str."""
+    return value if isinstance(value, dict) else json.loads(value)
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -121,12 +126,12 @@ class PostgresStateStore:
     async def get_task(self, task_id: str) -> Task | None:
         cursor = await self.conn.execute("SELECT data FROM tasks WHERE id = %s", (task_id,))
         row = await cursor.fetchone()
-        return Task.model_validate(row[0] if isinstance(row[0], dict) else json.loads(row[0])) if row else None
+        return Task.model_validate(_decode_json(row[0])) if row else None
 
     async def list_tasks(self) -> list[Task]:
         cursor = await self.conn.execute("SELECT data FROM tasks ORDER BY created_at DESC")
         rows = await cursor.fetchall()
-        return [Task.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0])) for r in rows]
+        return [Task.model_validate(_decode_json(r[0])) for r in rows]
 
     async def save_plan(self, plan: PlanGraph) -> None:
         # One transaction: the connection is autocommit, so without it a failure
@@ -162,7 +167,7 @@ class PostgresStateStore:
         row = await cursor.fetchone()
         if not row:
             return None
-        return PlanGraph.model_validate(row[0] if isinstance(row[0], dict) else json.loads(row[0]))
+        return PlanGraph.model_validate(_decode_json(row[0]))
 
     async def save_artifact(self, artifact: Artifact) -> None:
         await self.conn.execute(
@@ -183,14 +188,14 @@ class PostgresStateStore:
         row = await cursor.fetchone()
         if not row:
             return None
-        return Artifact.model_validate(row[0] if isinstance(row[0], dict) else json.loads(row[0]))
+        return Artifact.model_validate(_decode_json(row[0]))
 
     async def list_artifacts(self, task_id: str) -> list[Artifact]:
         cursor = await self.conn.execute(
             "SELECT data FROM artifacts WHERE task_id = %s ORDER BY created_at", (task_id,)
         )
         rows = await cursor.fetchall()
-        return [Artifact.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0])) for r in rows]
+        return [Artifact.model_validate(_decode_json(r[0])) for r in rows]
 
     async def request_cancel(self, task_id: str) -> None:
         await self.conn.execute(
@@ -200,7 +205,9 @@ class PostgresStateStore:
         )
 
     async def is_cancelled(self, task_id: str) -> bool:
-        cursor = await self.conn.execute("SELECT 1 FROM cancel_flags WHERE task_id = %s", (task_id,))
+        cursor = await self.conn.execute(
+            "SELECT 1 FROM cancel_flags WHERE task_id = %s", (task_id,)
+        )
         return await cursor.fetchone() is not None
 
     async def clear_cancel(self, task_id: str) -> None:
@@ -226,7 +233,7 @@ class PostgresStateStore:
             return None
         return {
             "id": row[0], "task_id": row[1], "step_id": row[2], "status": row[3],
-            "data": row[4] if isinstance(row[4], dict) else json.loads(row[4]),
+            "data": _decode_json(row[4]),
         }
 
     async def resolve_hitl_request(
