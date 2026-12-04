@@ -1,7 +1,8 @@
 """Independent verifiers that check deliverables instead of trusting agents.
 
-- CodeVerifier: runs acceptance commands (pytest / ruff / custom) and checks
-  exit codes.
+- CodeVerifier: runs allowlisted acceptance commands through an injected
+  sandbox CommandRunner and checks exit codes. There is no host fallback: when
+  no runner is wired, verification fails closed instead of executing anything.
 - ResearchVerifier: checks the report artifact exists on disk, contains the
   required sections and carries traceable citations.
 - ScenarioVerifier: dispatches by task.scenario.
@@ -9,16 +10,27 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
+from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS
 from spoon_agent.models.domain import Artifact, PlanGraph, Step, Task
 
-DEFAULT_CODE_COMMANDS = ["pytest -q", "ruff check ."]
 DEFAULT_REQUIRED_SECTIONS = ["## 结论", "## 参考"]
 CITATION_PATTERN = re.compile(r"https?://\S+|\[\d+\]")
+
+NO_RUNNER_EXIT_CODE = 127
+NO_RUNNER_REASON = (
+    "no sandbox command runner configured; acceptance commands are never "
+    "executed on the gateway host, so this task cannot be verified"
+)
+
+
+class VerificationError(RuntimeError):
+    """Raised when acceptance commands are not permitted by server policy."""
 
 
 @dataclass
@@ -27,29 +39,74 @@ class CommandResult:
     output: str
 
 
-class CommandRunner:
-    """Runs a shell command; production wires this into the sandbox backend."""
+class CommandRunner(Protocol):
+    """Executes one acceptance command; implementations must run it in the sandbox."""
+
+    async def run(self, command: str, cwd: str) -> CommandResult: ...
+
+
+class UnavailableCommandRunner:
+    """Default runner: reports failure rather than touching the host shell."""
 
     async def run(self, command: str, cwd: str) -> CommandResult:
-        proc = await asyncio.create_subprocess_shell(
-            command,
-            cwd=cwd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        out, _ = await proc.communicate()
-        return CommandResult(exit_code=proc.returncode or 0, output=out.decode(errors="replace"))
+        return CommandResult(exit_code=NO_RUNNER_EXIT_CODE, output=NO_RUNNER_REASON)
+
+
+class CommandPolicy:
+    """Server-side allowlist deciding which acceptance commands may run.
+
+    Task metadata can only select commands the operator already allowed. A
+    request for anything else raises instead of being silently dropped, so a
+    task can never look verified by commands that never ran.
+    """
+
+    def __init__(self, allowed: Sequence[str] = DEFAULT_VERIFY_COMMANDS) -> None:
+        cleaned = [str(a).strip() for a in allowed]
+        self._allowed = tuple(dict.fromkeys(a for a in cleaned if a))
+        self._lookup = frozenset(self._allowed)
+
+    @property
+    def allowed(self) -> tuple[str, ...]:
+        return self._allowed
+
+    def resolve(self, task: Task) -> list[str]:
+        requested = task.metadata.get("verify_commands")
+        if requested is None:
+            commands = list(self._allowed)
+        else:
+            if isinstance(requested, str):
+                requested = [requested]
+            if not isinstance(requested, (list, tuple)):
+                raise VerificationError("verify_commands must be a string or a list of strings")
+            commands = [str(c).strip() for c in requested if str(c).strip()]
+            denied = [c for c in commands if c not in self._lookup]
+            if denied:
+                raise VerificationError(
+                    f"verify_commands {denied} not permitted by server policy; "
+                    f"allowed: {list(self._allowed)}"
+                )
+        if not commands:
+            raise VerificationError(
+                "no acceptance commands available; refusing to pass a task without verification"
+            )
+        return commands
 
 
 class CodeVerifier:
-    """Verifies code-engineering tasks by executing acceptance commands."""
+    """Verifies code-engineering tasks by executing allowlisted commands."""
 
-    def __init__(self, runner: CommandRunner | None = None) -> None:
-        self._runner = runner or CommandRunner()
+    def __init__(
+        self, runner: CommandRunner | None = None, policy: CommandPolicy | None = None
+    ) -> None:
+        self._runner = runner or UnavailableCommandRunner()
+        self._policy = policy or CommandPolicy()
+
+    @property
+    def policy(self) -> CommandPolicy:
+        return self._policy
 
     def _commands(self, task: Task) -> list[str]:
-        commands = task.metadata.get("verify_commands")
-        return list(commands) if commands else list(DEFAULT_CODE_COMMANDS)
+        return self._policy.resolve(task)
 
     async def verify_step(self, task: Task, step: Step, artifacts: list[Artifact]) -> bool:
         # Only verifier-role steps gate on command execution; coder steps are

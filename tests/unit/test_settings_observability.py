@@ -35,6 +35,19 @@ def test_settings_from_env_overrides(monkeypatch) -> None:
     assert settings.max_concurrency == 8
 
 
+def test_settings_verify_commands_allowlist(monkeypatch) -> None:
+    from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS
+
+    monkeypatch.delenv("SPOON_VERIFY_COMMANDS", raising=False)
+    assert Settings.from_env().verify_commands == list(DEFAULT_VERIFY_COMMANDS)
+
+    monkeypatch.setenv("SPOON_VERIFY_COMMANDS", " make test , pytest -q ,, ")
+    assert Settings.from_env().verify_commands == ["make test", "pytest -q"]
+
+    monkeypatch.setenv("SPOON_VERIFY_COMMANDS", "")
+    assert Settings.from_env().verify_commands == []
+
+
 async def test_build_state_and_bus_sqlite(tmp_path: Path) -> None:
     settings = Settings(db_path=str(tmp_path / "s.db"), workspace_root=str(tmp_path / "ws"))
     state = await build_state(settings)

@@ -4,12 +4,20 @@ from spoon_agent.orchestrator.linear import LinearTaskRunner
 from spoon_agent.orchestrator.planner import LLMPlanner, PlanningError
 from spoon_agent.orchestrator.verifier import (
     CodeVerifier,
+    CommandPolicy,
+    CommandResult,
+    CommandRunner,
     ResearchVerifier,
     ScenarioVerifier,
+    UnavailableCommandRunner,
+    VerificationError,
 )
 
 __all__ = [
     "CodeVerifier",
+    "CommandPolicy",
+    "CommandResult",
+    "CommandRunner",
     "DAGScheduler",
     "LLMPlanner",
     "LinearTaskRunner",
@@ -17,5 +25,7 @@ __all__ = [
     "Planner",
     "ResearchVerifier",
     "ScenarioVerifier",
+    "UnavailableCommandRunner",
     "Verifier",
+    "VerificationError",
 ]

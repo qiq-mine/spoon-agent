@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS
 from spoon_agent.observability.langfuse_hook import LangfuseTracer, TracedEventBus
 from spoon_agent.state.base import EventBus, StateStore
 
@@ -24,6 +25,7 @@ class Settings(BaseModel):
     langfuse_secret_key: str = ""
     langfuse_host: str = ""
     max_concurrency: int = 4
+    verify_commands: list[str] = Field(default_factory=lambda: list(DEFAULT_VERIFY_COMMANDS))
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -40,7 +42,15 @@ class Settings(BaseModel):
             langfuse_secret_key=os.environ.get("LANGFUSE_SECRET_KEY", ""),
             langfuse_host=os.environ.get("LANGFUSE_HOST", ""),
             max_concurrency=int(os.environ.get("SPOON_MAX_CONCURRENCY", "4")),
+            verify_commands=_split_commands(os.environ.get("SPOON_VERIFY_COMMANDS")),
         )
+
+
+def _split_commands(raw: str | None) -> list[str]:
+    """Parse the operator-controlled acceptance command allowlist."""
+    if raw is None:
+        return list(DEFAULT_VERIFY_COMMANDS)
+    return [part.strip() for part in raw.split(",") if part.strip()]
 
 
 async def build_state(settings: Settings) -> StateStore:

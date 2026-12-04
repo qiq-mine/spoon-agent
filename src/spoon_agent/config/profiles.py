@@ -29,6 +29,11 @@ class WorkerProfile(BaseModel):
     require_hitl: bool = False
 
 
+# Operator-controlled allowlist of acceptance commands. Task metadata may only
+# select from these; it can never introduce a new one.
+DEFAULT_VERIFY_COMMANDS: tuple[str, ...] = ("pytest -q", "ruff check .")
+
+
 DEFAULT_PROFILES: dict[str, WorkerProfile] = {
     "researcher": WorkerProfile(
         role="researcher",
