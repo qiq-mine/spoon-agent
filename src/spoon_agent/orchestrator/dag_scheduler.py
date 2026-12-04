@@ -46,6 +46,7 @@ class DAGScheduler:
         verifier: Verifier | None = None,
         profiles: dict[str, WorkerProfile] | None = None,
         max_concurrency: int = 4,
+        max_replans: int = 1,
     ) -> None:
         self._state = state
         self._bus = bus
@@ -54,6 +55,7 @@ class DAGScheduler:
         self._verifier = verifier
         self._profiles = profiles or DEFAULT_PROFILES
         self._semaphore = asyncio.Semaphore(max_concurrency)
+        self._max_replans = max_replans
 
     async def _publish(
         self, task_id: str, event_type: str, payload: dict[str, Any] | None = None,
@@ -80,7 +82,6 @@ class DAGScheduler:
             task.id, "task.started", {"scenario": task.scenario, "goal": task.goal}
         )
 
-        replans_used = 0
         while True:
             if await self._state.is_cancelled(task.id):
                 return await self._finish(task, plan, TaskStatus.CANCELLED, "task.cancelled")
@@ -105,8 +106,13 @@ class DAGScheduler:
             ready = plan.ready_steps()
             if not ready:
                 failed = next((s for s in plan.steps if s.status == StepStatus.FAILED), None)
-                if failed is not None and self._planner is not None and replans_used < 1:
-                    replans_used += 1
+                # plan.replans_used is the same counter LLMPlanner.replan checks
+                # and increments, so scheduler and planner share one budget.
+                if (
+                    failed is not None
+                    and self._planner is not None
+                    and plan.replans_used < self._max_replans
+                ):
                     await self._publish(
                         task.id, "task.replanning", {"failed_step": failed.id}, step_id=failed.id
                     )

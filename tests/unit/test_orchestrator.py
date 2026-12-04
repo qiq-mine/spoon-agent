@@ -143,9 +143,70 @@ async def test_replan_keeps_completed_steps() -> None:
     assert "s1" in ids and "s2" not in ids and "fix1" in ids
     assert not merged.has_cycles()
 
-    planner.replan_count = planner._max_replans
+    assert merged.replans_used == 1
+
+    exhausted = merged.model_copy(update={"replans_used": planner.max_replans})
     with pytest.raises(PlanningError, match="budget"):
-        await planner.replan(Task(id="t1", goal="x"), merged, merged.steps[0])
+        await planner.replan(Task(id="t1", goal="x"), exhausted, exhausted.steps[0])
+
+
+async def test_replan_budget_is_per_task_not_per_planner() -> None:
+    """The gateway shares one planner across tasks; each task gets its own budget."""
+    async def llm(prompt: str) -> str:
+        return json.dumps({"steps": [{"id": "fix", "title": "fix", "goal": "g"}]})
+
+    planner = LLMPlanner(llm, max_replans=1)
+    for task_id in ("t1", "t2", "t3"):
+        current = PlanGraph(
+            task_id=task_id,
+            steps=[Step(id="bad", title="t", goal="g", status=StepStatus.FAILED, error="boom")],
+        )
+        merged = await planner.replan(Task(id=task_id, goal="x"), current, current.steps[0])
+        assert merged.replans_used == 1
+        assert [s.id for s in merged.steps] == ["fix"]
+
+
+async def test_a_rejected_replan_does_not_consume_the_budget() -> None:
+    responses = iter([
+        "not json at all",
+        json.dumps({"steps": [{"id": "ok", "title": "t", "goal": "g"}]}),
+    ])
+
+    async def llm(prompt: str) -> str:
+        return next(responses)
+
+    planner = LLMPlanner(llm, max_replans=1)
+    current = PlanGraph(
+        task_id="t1",
+        steps=[Step(id="bad", title="t", goal="g", status=StepStatus.FAILED, error="boom")],
+    )
+
+    with pytest.raises(PlanningError, match="no JSON object"):
+        await planner.replan(Task(id="t1", goal="x"), current, current.steps[0])
+    assert current.replans_used == 0
+
+    merged = await planner.replan(Task(id="t1", goal="x"), current, current.steps[0])
+    assert merged.replans_used == 1
+
+
+async def test_replan_rejects_duplicate_ids_among_new_steps() -> None:
+    """PlanGraph.by_id folds duplicates, so a repeated id would silently drop a step."""
+    async def llm(prompt: str) -> str:
+        return json.dumps({"steps": [
+            {"id": "same", "title": "a", "goal": "g"},
+            {"id": "same", "title": "b", "goal": "g"},
+        ]})
+
+    planner = LLMPlanner(llm)
+    current = PlanGraph(
+        task_id="t1",
+        steps=[
+            Step(id="s1", title="done", goal="g", status=StepStatus.COMPLETED),
+            Step(id="bad", title="t", goal="g", status=StepStatus.FAILED, error="boom"),
+        ],
+    )
+    with pytest.raises(PlanningError, match="duplicate step ids"):
+        await planner.replan(Task(id="t1", goal="x"), current, current.steps[1])
 
 
 # -- DAGScheduler ----------------------------------------------------------------
@@ -259,6 +320,47 @@ async def test_scheduler_replans_on_failure(deps) -> None:
     assert final is not None
     ids = {s.id for s in final.steps}
     assert "good" in ids and "bad" not in ids
+
+
+async def test_scheduler_and_planner_share_one_replan_budget(deps) -> None:
+    state, bus = deps
+
+    async def never(prompt: str) -> str:
+        raise AssertionError("the LLM must not be called once the budget is gone")
+
+    def failing_plan(task_id: str, replans_used: int = 0) -> PlanGraph:
+        return PlanGraph(
+            task_id=task_id,
+            replans_used=replans_used,
+            steps=[Step(id="bad", title="t", goal="g", max_retries=0)],
+        )
+
+    # The scheduler's ceiling stops it from asking for a replan at all.
+    worker = ScriptedWorker()
+    worker.fail_times["bad"] = 99
+    scheduler = DAGScheduler(
+        state, bus, worker, planner=LLMPlanner(never, max_replans=2), max_replans=0
+    )
+    task = Task(goal="g")
+    await state.save_task(task)
+    plan = failing_plan(task.id)
+    assert await scheduler.run(task, plan) == TaskStatus.FAILED
+    assert plan.replans_used == 0
+    assert task.status == TaskStatus.FAILED
+
+    # A budget the plan has already spent is refused by the planner, and the
+    # refusal must not be counted as another replan.
+    worker2 = ScriptedWorker()
+    worker2.fail_times["bad"] = 99
+    scheduler2 = DAGScheduler(
+        state, bus, worker2, planner=LLMPlanner(never, max_replans=1), max_replans=2
+    )
+    task2 = Task(goal="g2")
+    await state.save_task(task2)
+    assert await scheduler2.run(task2, failing_plan(task2.id, replans_used=1)) == TaskStatus.FAILED
+
+    stored = await state.get_plan(task2.id)
+    assert stored is not None and stored.replans_used == 1
 
 
 async def test_scheduler_honors_cancel(deps) -> None:

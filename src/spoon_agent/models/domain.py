@@ -77,6 +77,9 @@ class PlanGraph(BaseModel):
 
     task_id: str
     version: int = 1
+    # Kept on the plan rather than on the planner: one planner instance serves
+    # every task, so a counter there would leak budget across tasks.
+    replans_used: int = 0
     steps: list[Step] = Field(default_factory=list)
 
     def ready_steps(self) -> list[Step]:

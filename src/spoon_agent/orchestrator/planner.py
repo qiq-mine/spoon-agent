@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Awaitable, Callable, Protocol
+from collections.abc import Awaitable, Callable
+from typing import Any, Protocol
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -93,7 +94,10 @@ class LLMPlanner:
     def __init__(self, llm: LLMClient | Callable[[str], Awaitable[str]], max_replans: int = 2):
         self._complete = llm.complete if hasattr(llm, "complete") else llm
         self._max_replans = max_replans
-        self.replan_count = 0
+
+    @property
+    def max_replans(self) -> int:
+        return self._max_replans
 
     async def plan(self, task: Task) -> PlanGraph:
         prompt = PLAN_PROMPT.format(goal=task.goal, scenario=task.scenario)
@@ -107,9 +111,13 @@ class LLMPlanner:
         return plan
 
     async def replan(self, task: Task, current: PlanGraph, failed_step: Step) -> PlanGraph:
-        if self.replan_count >= self._max_replans:
-            raise PlanningError("replan budget exhausted")
-        self.replan_count += 1
+        # The budget is read from the plan, not from this instance: one planner
+        # serves every task in the gateway, so an instance counter would let the
+        # first tasks starve all later ones.
+        if current.replans_used >= self._max_replans:
+            raise PlanningError(
+                f"replan budget exhausted ({current.replans_used}/{self._max_replans})"
+            )
 
         completed = [s for s in current.steps if s.status == StepStatus.COMPLETED]
         completed_ids = {s.id for s in completed}
@@ -126,7 +134,9 @@ class LLMPlanner:
             failed_id=failed_step.id,
             failed_goal=failed_step.goal,
             error=failed_step.error or "unknown",
-            completed="\n".join(f"- {s.id}: {s.title} -> {s.result_summary or 'ok'}" for s in completed)
+            completed="\n".join(
+                f"- {s.id}: {s.title} -> {s.result_summary or 'ok'}" for s in completed
+            )
             or "(none)",
             dropped="\n".join(f"- {s.id}: {s.title}" for s in dropped) or "(none)",
         )
@@ -140,8 +150,11 @@ class LLMPlanner:
             task_id=task.id,
             version=current.version + 1,
             steps=[*completed, *new_steps],
+            # Counted only once the merged graph validates: raising above must
+            # not consume the task's budget.
+            replans_used=current.replans_used + 1,
         )
-        self._check_graph(merged, known_ids=completed_ids | {s.id for s in new_steps})
+        self._check_graph(merged)
         return merged
 
     def _validate(self, raw: str) -> PlannerOutput:
@@ -151,9 +164,9 @@ class LLMPlanner:
         except (ValidationError, json.JSONDecodeError) as exc:
             raise PlanningError(f"invalid planner output: {exc}") from exc
 
-    def _check_graph(self, plan: PlanGraph, known_ids: set[str] | None = None) -> None:
-        ids = known_ids or {s.id for s in plan.steps}
-        if len(ids) != len(plan.steps) and known_ids is None:
+    def _check_graph(self, plan: PlanGraph) -> None:
+        ids = {s.id for s in plan.steps}
+        if len(ids) != len(plan.steps):
             raise PlanningError("duplicate step ids")
         for step in plan.steps:
             for dep in step.depends_on:
