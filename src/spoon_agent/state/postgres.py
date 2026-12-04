@@ -223,7 +223,31 @@ class PostgresStateStore:
             "data": row[4] if isinstance(row[4], dict) else json.loads(row[4]),
         }
 
-    async def resolve_hitl_request(self, request_id: str, status: str) -> None:
-        await self.conn.execute(
-            "UPDATE hitl_requests SET status = %s WHERE id = %s", (status, request_id)
+    async def resolve_hitl_request(
+        self, request_id: str, status: str, decision: dict[str, Any] | None = None
+    ) -> None:
+        if decision is None:
+            await self.conn.execute(
+                "UPDATE hitl_requests SET status = %s WHERE id = %s", (status, request_id)
+            )
+            return
+        # The decision is stored with the request so a worker waiting in another
+        # process can read back what was approved.
+        cursor = await self.conn.execute(
+            "SELECT data FROM hitl_requests WHERE id = %s", (request_id,)
         )
+        row = await cursor.fetchone()
+        data = row[0] if row is not None and isinstance(row[0], dict) else {}
+        data["decision"] = decision
+        await self.conn.execute(
+            "UPDATE hitl_requests SET status = %s, data = %s WHERE id = %s",
+            (status, json.dumps(data), request_id),
+        )
+
+    async def count_pending_hitl(self, task_id: str) -> int:
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) FROM hitl_requests WHERE task_id = %s AND status = 'pending'",
+            (task_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row is not None else 0

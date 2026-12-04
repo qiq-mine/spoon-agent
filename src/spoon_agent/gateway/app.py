@@ -203,8 +203,12 @@ def create_app(
         decision: dict[str, Any] = {"action": body.action}
         if body.edited_args is not None:
             decision["edited_args"] = body.edited_args
-        if not app.state.coordinator.resolve(body.request_id, decision):
-            raise HTTPException(status_code=404, detail="no pending HITL request with that id")
+        # Ownership is checked here: a request id alone must not be resolvable
+        # through an unrelated task's endpoint.
+        if not await app.state.coordinator.resolve(task_id, body.request_id, decision):
+            raise HTTPException(
+                status_code=404, detail="no pending HITL request with that id for this task"
+            )
         return {"status": "resolved"}
 
     @app.get("/api/tasks/{task_id}/artifacts")

@@ -274,11 +274,35 @@ class SqliteStateStore:
             "data": json.loads(row["data"]),
         }
 
-    async def resolve_hitl_request(self, request_id: str, status: str) -> None:
-        await self.db.execute(
-            "UPDATE hitl_requests SET status = ? WHERE id = ?", (status, request_id)
-        )
+    async def resolve_hitl_request(
+        self, request_id: str, status: str, decision: dict[str, Any] | None = None
+    ) -> None:
+        if decision is None:
+            await self.db.execute(
+                "UPDATE hitl_requests SET status = ? WHERE id = ?", (status, request_id)
+            )
+        else:
+            # The decision is stored with the request so a worker waiting in
+            # another process can read back what was approved.
+            cursor = await self.db.execute(
+                "SELECT data FROM hitl_requests WHERE id = ?", (request_id,)
+            )
+            row = await cursor.fetchone()
+            data = json.loads(row["data"]) if row is not None else {}
+            data["decision"] = decision
+            await self.db.execute(
+                "UPDATE hitl_requests SET status = ?, data = ? WHERE id = ?",
+                (status, json.dumps(data), request_id),
+            )
         await self.db.commit()
+
+    async def count_pending_hitl(self, task_id: str) -> int:
+        cursor = await self.db.execute(
+            "SELECT COUNT(*) FROM hitl_requests WHERE task_id = ? AND status = 'pending'",
+            (task_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row is not None else 0
 
 
 class SqliteEventBus:
