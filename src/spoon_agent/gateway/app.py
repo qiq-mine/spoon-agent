@@ -26,6 +26,7 @@ from spoon_agent.worker.harness_adapter import HarnessWorkerAdapter
 from spoon_agent.worker.runner import WorkerRunner
 
 DEFAULT_DB_PATH = "~/.spoon-agent/spoon_agent.db"
+TERMINAL_TASK_STATUSES = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
 
 
 class TaskCreate(BaseModel):
@@ -93,6 +94,7 @@ def create_app(
             app.state.worker = worker
         app.state.state = state
         app.state.bus = bus
+        app.state.runners = runners
         if planner is not None:
             app.state.runner = DAGScheduler(
                 state, bus, app.state.worker,
@@ -102,8 +104,22 @@ def create_app(
         else:
             app.state.runner = LinearTaskRunner(state, bus, app.state.worker)
         yield
-        for task in runners.values():
-            task.cancel()
+        # Cancel in-flight runners and let them finish before the backends close,
+        # so no runner writes state to a closed store and nothing is left in
+        # `running` just because the process went away.
+        pending = list(runners.items())
+        for _, runner_task in pending:
+            runner_task.cancel()
+        await asyncio.gather(*(t for _, t in pending), return_exceptions=True)
+        for task_id, _ in pending:
+            runners.pop(task_id, None)
+            leftover = await state.get_task(task_id)
+            if leftover is not None and leftover.status not in TERMINAL_TASK_STATUSES:
+                leftover.status = TaskStatus.CANCELLED
+                await state.save_task(leftover)
+                await bus.publish(
+                    _event(task_id, "task.cancelled", {"error": "gateway shutting down"})
+                )
         if owns_state and hasattr(state, "aclose"):
             await state.aclose()
         inner_bus = getattr(bus, "_inner", bus)
@@ -146,17 +162,20 @@ def create_app(
         )
 
         async def _fail_on_crash(task_id: str, exc: BaseException) -> None:
+            """Report a crashed runner, unless the task already reached a terminal
+            status: a second `task.failed` would show up as a duplicate failure."""
             crashed = await state.get_task(task_id)
-            if crashed is not None and crashed.status not in (
-                TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED
-            ):
-                crashed.status = TaskStatus.FAILED
-                await state.save_task(crashed)
+            if crashed is None or crashed.status in TERMINAL_TASK_STATUSES:
+                return
+            crashed.status = TaskStatus.FAILED
+            await state.save_task(crashed)
             await bus.publish(
                 _event(task_id, "task.failed", {"error": f"{type(exc).__name__}: {exc}"})
             )
 
         def _on_runner_done(runner_task: asyncio.Task, task_id: str = task.id) -> None:
+            # Cancelled runners must be dropped too, or the dict grows per task.
+            runners.pop(task_id, None)
             if runner_task.cancelled():
                 return
             exc = runner_task.exception()
