@@ -2,17 +2,38 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
 
 class SandboxType(StrEnum):
-    """Supported execution isolation backends mapped to nano-harness backends."""
+    """Backend spec types accepted by `nano_harness.backends.resolve_backend`.
 
-    DOCKER = "docker_sandbox"
-    OPENSANDBOX = "opensandbox_sandbox"
-    BWRAP = "bwrap_shell"
+    Values must stay in sync with nano-harness `_BUILTIN_TYPES`; an unknown
+    string raises ValueError at resolve time. bwrap is not a spec type — it is
+    selected automatically inside `local_shell` when available.
+    """
+
+    DOCKER = "docker"
+    OPENSANDBOX = "opensandbox"
+    LOCAL_SHELL = "local_shell"
+
+
+@dataclass(frozen=True)
+class ModelEndpoint:
+    """OpenAI-compatible endpoint used for planning and worker model calls."""
+
+    base_url: str
+    api_key: str
+    model: str
+    provider_id: str = "spoon"
+
+    @property
+    def model_ref(self) -> str:
+        """`<provider_id>/<model_id>` form used by nano-harness model selection."""
+        return f"{self.provider_id}/{self.model}"
 
 
 class WorkerProfile(BaseModel):

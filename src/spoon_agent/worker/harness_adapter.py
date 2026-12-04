@@ -1,34 +1,43 @@
 """Adapter bridging spoon-agent steps to nano-harness HarnessAgent execution.
 
-The adapter maps a WorkerProfile onto nano-harness configuration, enforces the
-docker_sandbox backend (a debug-only escape hatch allows downgrading), and
-normalizes native harness events into unified `spoon_agent.models.Event`
-objects. Cancellation is cooperative: a poller watches `StateStore.is_cancelled`
-and invokes the harness cancel interface when a flag appears.
+The adapter maps a WorkerProfile onto `HarnessAgentConfig` plus a per-call
+`ChatRequest`, enforces the docker backend (a debug-only escape hatch allows
+downgrading), and normalizes native stream chunks into unified
+`spoon_agent.models.Event` objects. Cancellation is cooperative: a poller
+watches `StateStore.is_cancelled` and calls `HarnessAgent.cancel(thread_id)`.
+
+Field and method names here mirror nano-harness exactly; `tests/unit/
+test_harness_adapter.py` constructs a real `HarnessAgentConfig` from
+`build_agent_config` output so the mapping cannot drift silently.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
-from typing import Any, Callable
+from typing import Any
 
-from spoon_agent.config.profiles import SandboxType, WorkerProfile
+from spoon_agent.config.profiles import ModelEndpoint, SandboxType, WorkerProfile
 from spoon_agent.models.domain import Event, Step, Task
 from spoon_agent.state.base import StateStore
 
-# Mapping from nano-harness native event types to unified spoon-agent types.
+# nano-harness `AgentEventType` values (protocols/langgraph.py) mapped onto the
+# unified spoon-agent event vocabulary. `hitl_required` is handled separately
+# because it suspends the worker rather than becoming a plain event.
 EVENT_TYPE_MAP = {
     "token": "worker.token",
-    "tool_call": "worker.tool_call",
+    "reasoning": "worker.reasoning",
+    "tool_call_chunk": "worker.tool_call",
     "tool_result": "worker.tool_result",
-    "hitl_interrupt": "hitl.requested",
-    "error": "worker.error",
-    "result": "step.result",
-    "message": "worker.message",
+    "usage": "worker.usage",
+    "state_update": "worker.state_update",
+    "state_snapshot": "worker.state_snapshot",
+    "custom": "worker.custom",
 }
+
+HITL_CHUNK_TYPE = "hitl_required"
 
 CANCEL_POLL_INTERVAL_SECONDS = 0.5
 
@@ -45,21 +54,48 @@ def _load_harness() -> Any:
     return nano_harness
 
 
-def _event_fields(raw: Any) -> tuple[str, dict[str, Any]]:
-    """Extract (type, data) from a harness event whether dict- or object-shaped."""
-    if isinstance(raw, dict):
-        etype = str(raw.get("type", raw.get("event", "unknown")))
-        data = {k: v for k, v in raw.items() if k not in ("type", "event")}
-        return etype, data
-    etype = str(getattr(raw, "type", getattr(raw, "event", "unknown")))
-    data = getattr(raw, "data", None)
-    if isinstance(data, dict):
-        return etype, dict(data)
-    if data is not None:
-        return etype, {"data": data}
-    return etype, {
-        k: v for k, v in vars(raw).items() if k not in ("type", "event")
-    } if hasattr(raw, "__dict__") else (etype, {})
+def thread_id_for(task: Task, step: Step) -> str:
+    """Stable thread id so cancel and HITL resume can target a running step."""
+    return f"{task.id}:{step.id}"
+
+
+def normalize_chunk(chunk: Any) -> tuple[str, dict[str, Any]]:
+    """Extract (type, payload) from a nano-harness stream chunk.
+
+    Streamed text arrives under `content`; spoon-agent events expose it as
+    `text`, which is what the SSE consumers and the DAG scheduler read.
+    """
+    if isinstance(chunk, dict):
+        etype = str(chunk.get("type", "unknown"))
+        data = {k: v for k, v in chunk.items() if k != "type"}
+    else:
+        etype = str(getattr(chunk, "type", "unknown"))
+        raw = getattr(chunk, "data", None)
+        data = dict(raw) if isinstance(raw, dict) else {}
+    if "content" in data and "text" not in data:
+        data["text"] = data.pop("content")
+    return etype, data
+
+
+def harness_config_kwargs(harness: Any, config: dict[str, Any]) -> dict[str, Any]:
+    """Turn plain-dict provider specs into nano-harness config objects.
+
+    `build_agent_config` stays JSON-shaped so it can be asserted on (and logged)
+    without importing nano-harness; this is the single place that crosses over.
+    """
+    kwargs = dict(config)
+    providers = kwargs.get("providers")
+    if providers:
+        kwargs["providers"] = [
+            harness.ProviderConfig(
+                id=p["id"],
+                base_url=p["base_url"],
+                api_key=p["api_key"],
+                models=[harness.ModelConfig(id=m["id"]) for m in p.get("models", [])],
+            )
+            for p in providers
+        ]
+    return kwargs
 
 
 class HarnessWorkerAdapter:
@@ -69,37 +105,78 @@ class HarnessWorkerAdapter:
         self,
         state_store: StateStore,
         *,
+        endpoint: ModelEndpoint | None = None,
         agent_factory: Callable[..., Any] | None = None,
         allow_local_sandbox: bool = False,
         hitl_handler: Callable[[str, str | None, dict[str, Any]], Any] | None = None,
     ) -> None:
         self._state = state_store
+        self._endpoint = endpoint
         self._agent_factory = agent_factory
         self._allow_local_sandbox = allow_local_sandbox
         self._hitl_handler = hitl_handler
 
+    def resolve_sandbox(self, profile: WorkerProfile) -> SandboxType:
+        """Force the docker backend unless local execution was explicitly allowed."""
+        if profile.sandbox != SandboxType.DOCKER and not self._allow_local_sandbox:
+            return SandboxType.DOCKER
+        return profile.sandbox
+
     def build_agent_config(self, task: Task, step: Step, profile: WorkerProfile) -> dict[str, Any]:
-        """Translate a WorkerProfile into nano-harness HarnessAgentConfig kwargs."""
-        sandbox = profile.sandbox
-        if sandbox != SandboxType.DOCKER and not self._allow_local_sandbox:
-            sandbox = SandboxType.DOCKER
-        return {
+        """Build `HarnessAgentConfig` kwargs for one step.
+
+        Only real HarnessAgentConfig fields are produced. Per-invocation
+        concerns (skills, MCP servers, conversation mode, model override)
+        belong to ChatRequest and are built by `build_request`.
+        """
+        sandbox = self.resolve_sandbox(profile)
+        backend: Any = sandbox.value
+        if sandbox == SandboxType.DOCKER:
+            backend = {"type": sandbox.value, "allow_network": profile.allow_network}
+
+        config: dict[str, Any] = {
+            "name": f"spoon-{profile.role}",
             "workspace_dir": task.workspace_dir,
-            "model": profile.model,
-            "skills": list(profile.skills),
-            "mcp_servers": list(profile.mcp_servers),
-            "conversation_mode": profile.conversation_mode,
-            "sandbox_backend": sandbox.value,
-            "allow_network": profile.allow_network,
-            "require_hitl": profile.require_hitl,
+            "backend": backend,
         }
+        if self._endpoint is not None:
+            config["providers"] = [
+                {
+                    "id": self._endpoint.provider_id,
+                    "base_url": self._endpoint.base_url,
+                    "api_key": self._endpoint.api_key,
+                    "models": [{"id": self._endpoint.model}],
+                }
+            ]
+            config["default_model"] = self._endpoint.model_ref
+        return config
+
+    def build_request(
+        self, task: Task, step: Step, profile: WorkerProfile, context: str = ""
+    ) -> dict[str, Any]:
+        """Build `ChatRequest` kwargs for one step."""
+        request: dict[str, Any] = {
+            "messages": self.build_prompt(task, step, context),
+            "thread_id": thread_id_for(task, step),
+            "conversation_mode": profile.conversation_mode,
+            "source": "spoon-agent",
+        }
+        if profile.skills:
+            request["skills"] = list(profile.skills)
+        if profile.mcp_servers:
+            request["mcp_servers"] = list(profile.mcp_servers)
+        if profile.model:
+            # Must be a "<provider_id>/<model_id>" reference.
+            request["model"] = profile.model
+        return request
 
     def _create_agent(self, config: dict[str, Any]) -> Any:
         if self._agent_factory is not None:
             return self._agent_factory(**config)
         harness = _load_harness()
-        agent_config = harness.HarnessAgentConfig(**config)
-        return harness.HarnessAgent(agent_config)
+        return harness.HarnessAgent(
+            harness.HarnessAgentConfig(**harness_config_kwargs(harness, config))
+        )
 
     def build_prompt(self, task: Task, step: Step, context: str = "") -> str:
         parts = [f"Task goal: {task.goal}", f"Step: {step.title}", f"Step goal: {step.goal}"]
@@ -119,56 +196,69 @@ class HarnessWorkerAdapter:
         context: str = "",
     ) -> AsyncIterator[Event]:
         """Execute one step, yielding normalized events until completion or cancel."""
-        config = self.build_agent_config(task, step, profile)
-        agent = self._create_agent(config)
-        prompt = self.build_prompt(task, step, context)
+        agent = self._create_agent(self.build_agent_config(task, step, profile))
+        request = self.build_request(task, step, profile, context)
+        thread_id = str(request["thread_id"])
 
-        cancel_poller = asyncio.create_task(self._poll_cancel(agent, task.id))
+        cancel_poller = asyncio.create_task(self._poll_cancel(agent, task.id, thread_id))
         try:
-            async for raw in agent.stream_events(prompt):
-                etype, data = _event_fields(raw)
-                if etype == "hitl_interrupt" and self._hitl_handler is not None:
-                    # Coordinator publishes hitl.requested/hitl.resolved and
-                    # blocks until the user decides; the raw interrupt is not
-                    # forwarded to avoid duplicate events.
-                    decision = await self._hitl_handler(task.id, step.id, data)
-                    resume = getattr(agent, "resume", None)
-                    if resume is not None:
-                        result = resume(decision)
-                        if inspect.isawaitable(result):
-                            await result
-                    if str(decision.get("action")) == "reject":
-                        cancel = getattr(agent, "cancel", None)
-                        if cancel is not None:
-                            result = cancel()
-                            if inspect.isawaitable(result):
-                                await result
-                        yield Event(
-                            task_id=task.id,
-                            step_id=step.id,
-                            event_type="worker.error",
-                            payload={"message": "rejected by user via HITL"},
-                        )
-                        return
-                    continue
-                yield Event(
-                    task_id=task.id,
-                    step_id=step.id,
-                    event_type=EVENT_TYPE_MAP.get(etype, f"worker.{etype}"),
-                    payload=data,
-                )
+            async for event in self._consume(agent, task, step, request, thread_id):
+                yield event
         finally:
             cancel_poller.cancel()
             with suppress(asyncio.CancelledError):
                 await cancel_poller
 
-    async def _poll_cancel(self, agent: Any, task_id: str) -> None:
+    async def _consume(
+        self, agent: Any, task: Task, step: Step, request: dict[str, Any], thread_id: str
+    ) -> AsyncIterator[Event]:
+        # `hitl_required` is the last chunk of the stream it appears in, so the
+        # loop below can abandon that stream and continue from resume_hitl.
+        stream: Any = agent.stream(request)
+        while True:
+            decision: dict[str, Any] | None = None
+            async for chunk in stream:
+                etype, data = normalize_chunk(chunk)
+                if etype != HITL_CHUNK_TYPE:
+                    mapped = EVENT_TYPE_MAP.get(etype, f"worker.{etype}")
+                    yield self._event(task, step, mapped, data)
+                    continue
+                # The coordinator publishes hitl.requested/hitl.resolved and blocks
+                # until the user decides; the raw chunk is never forwarded.
+                if self._hitl_handler is None:
+                    yield self._event(
+                        task, step, "worker.error",
+                        {"message": "step needs human approval but no HITL handler is set"},
+                    )
+                    return
+                decision = await self._hitl_handler(task.id, step.id, data)
+                if str(decision.get("action")) == "reject":
+                    agent.cancel(thread_id)
+                    yield self._event(
+                        task, step, "worker.error", {"message": "rejected by user via HITL"}
+                    )
+                    return
+                break
+            if decision is None:
+                break
+            # Close the paused stream so HarnessAgent releases its cancel event;
+            # the resume config it stored is what resume_hitl replays from.
+            await stream.aclose()
+            stream = agent.resume_hitl(thread_id, [decision])
+
+        if await self._state.is_cancelled(task.id):
+            yield self._event(task, step, "worker.error", {"message": "cancelled by user"})
+
+    def _event(self, task: Task, step: Step, event_type: str, payload: dict[str, Any]) -> Event:
+        return Event(task_id=task.id, step_id=step.id, event_type=event_type, payload=payload)
+
+    async def _poll_cancel(self, agent: Any, task_id: str, thread_id: str) -> None:
         while True:
             await asyncio.sleep(CANCEL_POLL_INTERVAL_SECONDS)
             if await self._state.is_cancelled(task_id):
                 cancel = getattr(agent, "cancel", None)
                 if cancel is not None:
-                    result = cancel()
+                    result = cancel(thread_id)
                     if inspect.isawaitable(result):
                         await result
                 return

@@ -8,7 +8,7 @@
 
 | 阶段 | 周期建议 | 核心交付 | 验收标准 |
 |---|---|---|---|
-| **Phase 0：本地执行闭环** | 第 1 周 | SQLite 状态层 + `HarnessWorkerAdapter` + 线性调度 + FastAPI SSE | 提交一个简单任务，能在 `docker_sandbox` 中跑完 `nano-harness` 并通过 SSE 收到完整事件流 |
+| **Phase 0：本地执行闭环** | 第 1 周 | SQLite 状态层 + `HarnessWorkerAdapter` + 线性调度 + FastAPI SSE | 提交一个简单任务，能在 `docker` 沙箱中跑完 `nano-harness` 并通过 SSE 收到完整事件流 |
 | **Phase 1：DAG 编排与双场景跑通** | 第 2–3 周 | `Planner` / `DAGScheduler` / `Verifier` + 深度研究 & 代码工程场景 | 多步骤并行/依赖调度跑通，支持失败重试与局部 Re-plan，支持跨请求 Cancel 与 HITL 挂起恢复 |
 | **Phase 2：LobeUI 工作台联调** | 第 3–4 周 | `web/`（`@lobehub/ui`）完整界面 + Artifacts 预览 + HITL 审批卡片 | 浏览器中完成提问、实时看 DAG 进度树、审批高危操作、预览/下载报告与代码产物 |
 | **Phase 3：可观测、评测与集群演进准备** | 第 5 周+ | Langfuse 全链路 Trace + 场景 Eval 基准 + Postgres/Redis 适配层 | 基准集自动化回归通过；`StateStore` / `EventBus` 可通过配置切换至集群后端 |
@@ -27,10 +27,10 @@
 
 ### 0.2 `nano-harness` Worker 适配（`src/spoon_agent/worker/harness_adapter.py`）
 - 实现 `HarnessWorkerAdapter`（实现 `WorkerRunner` 协议）：
-  - 将 `WorkerProfile` 映射为 `nano_harness.HarnessAgentConfig`（注入 `workspace_dir`、`model`、`skills`、`mcp_servers`、`conversation_mode`）。
-  - 强制装配 `docker_sandbox` 后端（支持配置降级开关仅限本地调试）。
-  - 消费 `HarnessAgent.stream_events(...)`，将 `nano-harness` 原生事件（token、tool_call、tool_result、hitl_interrupt、error）归一化为 `spoon_agent.models.Event`。
-  - 监听 `StateStore.is_cancelled(task_id)`，触发时调用 `HarnessAgent` 取消接口中止当前执行。
+  - 将 `WorkerProfile` 映射为 `nano_harness.HarnessAgentConfig`（`name`、`workspace_dir`、`backend`，以及由 `ModelEndpoint` 生成的 `providers` / `default_model`）；`model`、`skills`、`mcp_servers`、`conversation_mode` 属于单次调用参数，映射到 `ChatRequest`。
+  - 强制装配 `docker` 后端（支持配置降级开关仅限本地调试）。
+  - 消费 `HarnessAgent.stream(request)` 的字典 chunk，将 `nano-harness` 原生事件（token、reasoning、tool_call_chunk、tool_result、usage、state_update、state_snapshot、custom）归一化为 `spoon_agent.models.Event`；`hitl_required` 交给 `HitlCoordinator`，凭 `resume_hitl(thread_id, [decision])` 续跑。
+  - 监听 `StateStore.is_cancelled(task_id)`，触发时调用 `HarnessAgent.cancel(thread_id)` 中止当前执行（`thread_id` 为 `f"{task.id}:{step.id}"`）。
 
 ### 0.3 最小调度与 Gateway API（`src/spoon_agent/gateway/`）
 - 实现 `POST /api/tasks`（创建任务并投递后台 `asyncio.Task`）。

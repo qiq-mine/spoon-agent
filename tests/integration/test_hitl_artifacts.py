@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -19,23 +20,22 @@ from .test_task_flow import FakeWorker, parse_sse, wait_for_status
 
 
 class InterruptingAgent:
-    """Fake harness agent emitting a hitl_interrupt mid-stream."""
+    """Fake harness agent pausing on hitl_required mid-stream."""
 
-    def __init__(self, rejected: bool = False, **config) -> None:
+    def __init__(self, **config) -> None:
         self.config = config
-        self.decision = None
-        self._rejected = rejected
+        self.decisions: list[dict] = []
 
-    def resume(self, decision: dict) -> None:
-        self.decision = decision
-
-    def cancel(self) -> None:
+    def cancel(self, thread_id: str) -> None:
         pass
 
-    async def stream_events(self, prompt: str):
-        yield {"type": "token", "text": "working"}
-        yield {"type": "hitl_interrupt", "tool": "shell", "args": {"cmd": "rm -rf build"}}
-        yield {"type": "result", "summary": "finished"}
+    async def stream(self, request: dict):
+        yield {"type": "token", "content": "working"}
+        yield {"type": "hitl_required", "tool": "shell", "args": {"cmd": "rm -rf build"}}
+
+    async def resume_hitl(self, thread_id: str, decisions: list[dict], **_: Any):
+        self.decisions.extend(decisions)
+        yield {"type": "token", "content": "finished"}
 
 
 @pytest.fixture

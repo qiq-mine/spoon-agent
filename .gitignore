@@ -17,3 +17,4 @@ venv/
 .spoon-agent/
 node_modules/
 *.tsbuildinfo
+plugins/
