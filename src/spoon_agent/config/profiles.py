@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha1
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -42,14 +44,22 @@ def docker_backend_spec(workspace_dir: str, *, allow_network: bool = False) -> d
 
     nano-harness does not bind-mount `workspace_dir` by default, so without this
     mount worker output would live only in the container filesystem: the
-    artifacts API reads host paths and the verifier runs in its own container,
-    so neither could see it. Binding at the identical path means no translation
-    is needed between host and container paths.
+    artifacts API reads host paths and the verifier runs its own sandbox, so
+    neither could see it. The bind target is the resolved path because that is
+    exactly what DockerSandbox uses as the in-container workspace root, which
+    keeps host and container paths identical.
+
+    The container is named after the workspace and kept alive on close, so every
+    step of a task and its acceptance commands share one sandbox — files, and
+    dependencies installed along the way.
     """
+    workspace = str(Path(workspace_dir).expanduser().resolve())
     return {
         "type": SandboxType.DOCKER.value,
         "allow_network": allow_network,
-        "volumes": {workspace_dir: {"bind": workspace_dir, "mode": "rw"}},
+        "volumes": {workspace: {"bind": workspace, "mode": "rw"}},
+        "sandbox_scope": "fixed",
+        "sandbox_id": f"spoon_ws_{sha1(workspace.encode()).hexdigest()[:16]}",
     }
 
 

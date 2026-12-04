@@ -123,11 +123,25 @@ def test_build_agent_config_only_uses_real_harness_fields(
 
 def test_docker_backend_binds_the_host_workspace(tmp_path: Path) -> None:
     """Worker output must survive on the host: artifacts and the verifier read it there."""
-    workspace = str(tmp_path / "task-ws")
-    spec = docker_backend_spec(workspace, allow_network=True)
+    workspace = tmp_path / "task-ws"
+    resolved = str(workspace.resolve())
+    spec = docker_backend_spec(str(workspace), allow_network=True)
     assert spec["type"] == "docker"
     assert spec["allow_network"] is True
-    assert spec["volumes"] == {workspace: {"bind": workspace, "mode": "rw"}}
+    # The bind target must equal DockerSandbox' in-container workspace root,
+    # which is the resolved workspace path.
+    assert spec["volumes"] == {resolved: {"bind": resolved, "mode": "rw"}}
+
+
+def test_docker_backend_names_one_persistent_sandbox_per_workspace(tmp_path: Path) -> None:
+    """Worker steps and acceptance commands must land in the same container."""
+    workspace = str(tmp_path / "ws")
+    first = docker_backend_spec(workspace)
+    second = docker_backend_spec(workspace, allow_network=True)
+    assert first["sandbox_scope"] == second["sandbox_scope"] == "fixed"
+    assert first["sandbox_id"] == second["sandbox_id"]
+    assert first["sandbox_id"].startswith("spoon_ws_")
+    assert docker_backend_spec(str(tmp_path / "other"))["sandbox_id"] != first["sandbox_id"]
 
 
 def test_endpoint_becomes_provider_and_default_model(

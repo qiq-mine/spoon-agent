@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from spoon_agent.models.domain import Artifact, PlanGraph, Step
-from spoon_agent.models.domain import Task
+from spoon_agent.config.profiles import docker_backend_spec
+from spoon_agent.models.domain import Artifact, PlanGraph, Step, Task
 from spoon_agent.orchestrator.verifier import (
     NO_RUNNER_EXIT_CODE,
+    SANDBOX_UNAVAILABLE_EXIT_CODE,
     CodeVerifier,
     CommandPolicy,
     CommandResult,
     ResearchVerifier,
+    SandboxCommandRunner,
     ScenarioVerifier,
     UnavailableCommandRunner,
     VerificationError,
@@ -162,3 +166,85 @@ async def test_scenario_verifier_dispatch(tmp_path: Path) -> None:
     research_task = Task(goal="g", scenario="deep_research")
     art = Artifact(task_id="y", name="report.md", path=str(report))
     assert await verifier.verify_task(research_task, PlanGraph(task_id="y"), [art])
+
+
+class FakeSandbox:
+    """Stands in for nano-harness DockerSandbox: sync execute, detach on close."""
+
+    def __init__(self, response: Any = None, error: Exception | None = None) -> None:
+        self._response = response
+        self._error = error
+        self.executed: list[tuple[str, int | None]] = []
+        self.closed = False
+
+    def execute(self, command: str, *, timeout: int | None = None) -> Any:
+        self.executed.append((command, timeout))
+        if self._error is not None:
+            raise self._error
+        return self._response
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _response(exit_code: int, output: str) -> Any:
+    return SimpleNamespace(exit_code=exit_code, output=output, truncated=False)
+
+
+async def test_sandbox_runner_maps_execute_response(tmp_path: Path) -> None:
+    sandbox = FakeSandbox(response=_response(0, "2 passed"))
+    runner = SandboxCommandRunner(timeout_seconds=42, backend_factory=lambda cwd: sandbox)
+
+    result = await runner.run("pytest -q", str(tmp_path))
+    assert (result.exit_code, result.output) == (0, "2 passed")
+    assert sandbox.executed == [("pytest -q", 42)]
+    assert sandbox.closed
+
+
+async def test_sandbox_runner_reports_nonzero_exit(tmp_path: Path) -> None:
+    sandbox = FakeSandbox(response=_response(1, "1 failed"))
+    runner = SandboxCommandRunner(backend_factory=lambda cwd: sandbox)
+
+    result = await runner.run("pytest -q", str(tmp_path))
+    assert result.exit_code == 1
+    assert not await CodeVerifier(runner=runner).verify_task(
+        Task(goal="g", workspace_dir=str(tmp_path)), PlanGraph(task_id="t"), []
+    )
+
+
+async def test_sandbox_runner_fails_closed_when_sandbox_unavailable(tmp_path: Path) -> None:
+    def unreachable(cwd: str) -> Any:
+        raise RuntimeError("docker daemon not reachable")
+
+    result = await SandboxCommandRunner(backend_factory=unreachable).run("pytest -q", str(tmp_path))
+    assert result.exit_code == SANDBOX_UNAVAILABLE_EXIT_CODE
+    assert "not executed" in result.output
+
+
+async def test_sandbox_runner_fails_closed_on_execute_error(tmp_path: Path) -> None:
+    sandbox = FakeSandbox(error=RuntimeError("exec_create failed"))
+    result = await SandboxCommandRunner(backend_factory=lambda cwd: sandbox).run(
+        "pytest -q", str(tmp_path)
+    )
+    assert result.exit_code == SANDBOX_UNAVAILABLE_EXIT_CODE
+    assert sandbox.closed
+
+
+async def test_sandbox_runner_requests_the_same_spec_as_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The invariant that makes sandboxed verification meaningful: one container."""
+    backends = pytest.importorskip("nano_harness.backends")
+    captured: dict[str, Any] = {}
+
+    def fake_resolve(spec: Any, **kwargs: Any) -> Any:
+        captured["spec"], captured["kwargs"] = spec, kwargs
+        return FakeSandbox(response=_response(0, "ok"))
+
+    monkeypatch.setattr(backends, "resolve_backend", fake_resolve)
+    result = await SandboxCommandRunner().run("ruff check .", str(tmp_path))
+
+    assert result.exit_code == 0
+    assert captured["spec"] == docker_backend_spec(str(tmp_path))
+    assert captured["kwargs"] == {"workspace_dir": str(tmp_path)}
+    assert captured["spec"]["sandbox_scope"] == "fixed"

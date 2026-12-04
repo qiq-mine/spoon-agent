@@ -1,7 +1,8 @@
 """Independent verifiers that check deliverables instead of trusting agents.
 
 - CodeVerifier: runs allowlisted acceptance commands through an injected
-  sandbox CommandRunner and checks exit codes. There is no host fallback: when
+  CommandRunner and checks exit codes. SandboxCommandRunner is the real one: it
+  executes inside the task's docker sandbox. There is no host fallback — when
   no runner is wired, verification fails closed instead of executing anything.
 - ResearchVerifier: checks the report artifact exists on disk, contains the
   required sections and carries traceable citations.
@@ -10,13 +11,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
-from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS
+from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS, docker_backend_spec
 from spoon_agent.models.domain import Artifact, PlanGraph, Step, Task
 
 DEFAULT_REQUIRED_SECTIONS = ["## 结论", "## 参考"]
@@ -27,6 +30,7 @@ NO_RUNNER_REASON = (
     "no sandbox command runner configured; acceptance commands are never "
     "executed on the gateway host, so this task cannot be verified"
 )
+SANDBOX_UNAVAILABLE_EXIT_CODE = 125
 
 
 class VerificationError(RuntimeError):
@@ -50,6 +54,53 @@ class UnavailableCommandRunner:
 
     async def run(self, command: str, cwd: str) -> CommandResult:
         return CommandResult(exit_code=NO_RUNNER_EXIT_CODE, output=NO_RUNNER_REASON)
+
+
+class SandboxCommandRunner:
+    """Runs acceptance commands inside the task's docker sandbox.
+
+    `docker_backend_spec` names the container after the workspace, so this
+    attaches to the very sandbox the workers ran in: the commands see the
+    produced files and whatever the steps installed. nano-harness' `execute`
+    is synchronous, hence the thread hops. A sandbox that cannot be started
+    fails closed — verification reports failure instead of passing silently.
+    """
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: int = 600,
+        backend_factory: Callable[[str], Any] | None = None,
+    ) -> None:
+        self._timeout = timeout_seconds
+        self._backend_factory = backend_factory
+
+    def _resolve(self, cwd: str) -> Any:
+        from nano_harness.backends import resolve_backend
+
+        return resolve_backend(docker_backend_spec(cwd), workspace_dir=cwd)
+
+    async def run(self, command: str, cwd: str) -> CommandResult:
+        factory = self._backend_factory or self._resolve
+        try:
+            backend = await asyncio.to_thread(factory, cwd)
+        except Exception as exc:
+            return CommandResult(
+                exit_code=SANDBOX_UNAVAILABLE_EXIT_CODE,
+                output=f"sandbox unavailable, command was not executed: {exc}",
+            )
+        try:
+            response = await asyncio.to_thread(backend.execute, command, timeout=self._timeout)
+        except Exception as exc:
+            return CommandResult(
+                exit_code=SANDBOX_UNAVAILABLE_EXIT_CODE,
+                output=f"command could not be executed in the sandbox: {exc}",
+            )
+        finally:
+            # Detach the wrapper; the named container stays up for later steps.
+            with suppress(Exception):
+                await asyncio.to_thread(backend.close)
+        return CommandResult(exit_code=int(response.exit_code), output=str(response.output))
 
 
 class CommandPolicy:
