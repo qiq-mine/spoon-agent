@@ -32,6 +32,17 @@ spoon-agent serve --help
 - **已配置模型**：任务由 `LLMPlanner` 规划成 DAG，各步骤经 `HarnessWorkerAdapter` 在 docker 沙箱中执行，任务级验收由 `ScenarioVerifier` 调用 `SandboxCommandRunner`，在同一沙箱内运行 `SPOON_VERIFY_COMMANDS` 白名单命令（默认 `pytest -q`、`ruff check .`）。
 - **未配置模型**：退化为单步线性执行（`LinearTaskRunner`），不规划、不验收。
 
+默认沙箱镜像是 `python:3.12-slim`（`SPOON_SANDBOX_IMAGE` 可改）。这个镜像没有 pytest 和 ruff。`SPOON_SANDBOX_BOOTSTRAP_TOOLS` 默认开启时，验收会先在**沙箱内** `pip install pytest ruff`（容器需要网络）；安装失败记为 `missing_tool`，不会当成测试没通过，也不会退回宿主机 shell。不依赖网络时先构建带工具链的镜像：
+
+```bash
+docker build -t spoon-agent-sandbox:py312 -f docker/sandbox/Dockerfile .
+SPOON_SANDBOX_IMAGE=spoon-agent-sandbox:py312 spoon-agent serve
+```
+
+同一 `ticket_key` 的追问走 `POST /api/tasks/by-ticket/{ticket_key}/followup`，复用原工作区。任务进入完成、失败、取消或等待人工时会写入 `brief.json`，`GET /api/briefs?since=&status=` 按窗口查询。外部事件先过 `POST /api/triggers` 的规则过滤（类型、权限、去重），再立项。CORS 默认只放行本机工作台来源，用 `SPOON_CORS_ORIGINS` 追加，不接受 `*`。
+
+流程约束见 [docs/engineering-rules.md](docs/engineering-rules.md)。
+
 `GET /health` 返回该进程真实生效的能力，客户端与评测脚本必须据此判断，而不是把任务终态当作「已通过验收」：
 
 ```json
