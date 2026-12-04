@@ -21,8 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS, docker_backend_spec
+from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS
 from spoon_agent.models.domain import Artifact, PlanGraph, Step, Task
+from spoon_agent.worker.sandbox import resolve_docker_backend
 
 DEFAULT_REQUIRED_SECTIONS = ["## 结论", "## 参考"]
 CITATION_PATTERN = re.compile(r"https?://\S+|\[\d+\]")
@@ -113,9 +114,9 @@ class SandboxCommandRunner:
         self._backend_factory = backend_factory
 
     def _resolve(self, cwd: str) -> Any:
-        from nano_harness.backends import resolve_backend
-
-        return resolve_backend(docker_backend_spec(cwd), workspace_dir=cwd)
+        # Shared with SandboxReclaimer: verification and reclamation must
+        # address the very same container.
+        return resolve_docker_backend(cwd)
 
     async def run(self, command: str, cwd: str) -> CommandResult:
         factory = self._backend_factory or self._resolve

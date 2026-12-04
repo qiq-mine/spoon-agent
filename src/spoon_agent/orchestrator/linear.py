@@ -20,6 +20,7 @@ from spoon_agent.models.domain import (
 )
 from spoon_agent.state.base import EventBus, StateStore
 from spoon_agent.worker.runner import WorkerRunner
+from spoon_agent.worker.sandbox import SandboxReclaimer
 
 SCENARIO_ROLES = {
     "research": "researcher",
@@ -41,11 +42,17 @@ class LinearTaskRunner:
         bus: EventBus,
         worker: WorkerRunner,
         profiles: dict[str, WorkerProfile] | None = None,
+        sandbox: SandboxReclaimer | None = None,
     ) -> None:
         self._state = state
         self._bus = bus
         self._worker = worker
         self._profiles = profiles or DEFAULT_PROFILES
+        self._sandbox = sandbox
+
+    async def _reclaim(self, task: Task) -> None:
+        if self._sandbox is not None:
+            await self._sandbox.destroy_for_task(self._state, task)
 
     async def _publish(
         self, task_id: str, event_type: str, payload: dict | None = None, step_id: str | None = None
@@ -90,6 +97,7 @@ class LinearTaskRunner:
             await self._state.save_plan(plan)
             await self._state.save_task(task)
             await self._publish(task.id, "task.cancelled", {}, step_id=step.id)
+            await self._reclaim(task)
             return
 
         if failed:
@@ -102,6 +110,7 @@ class LinearTaskRunner:
                 task.id, "step.failed", {"error": error}, step_id=step.id
             )
             await self._publish(task.id, "task.failed", {"error": error})
+            await self._reclaim(task)
             return
 
         step.status = StepStatus.COMPLETED
@@ -110,3 +119,4 @@ class LinearTaskRunner:
         await self._state.save_task(task)
         await self._publish(task.id, "step.completed", {"title": step.title}, step_id=step.id)
         await self._publish(task.id, "task.completed", {})
+        await self._reclaim(task)

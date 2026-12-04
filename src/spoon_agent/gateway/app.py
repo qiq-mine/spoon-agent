@@ -28,6 +28,7 @@ from spoon_agent.orchestrator.verifier import (
 from spoon_agent.state.base import EventBus, StateStore
 from spoon_agent.worker.harness_adapter import HarnessWorkerAdapter
 from spoon_agent.worker.runner import WorkerRunner
+from spoon_agent.worker.sandbox import SandboxReclaimer
 
 DEFAULT_DB_PATH = "~/.spoon-agent/spoon_agent.db"
 TERMINAL_TASK_STATUSES = (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
@@ -58,6 +59,7 @@ def create_app(
     verifier: Verifier | None = None,
     settings: Settings | None = None,
     db_path: str = DEFAULT_DB_PATH,
+    sandbox: SandboxReclaimer | None = None,
 ) -> FastAPI:
     """Create the local-first spoon-agent HTTP/SSE API application.
 
@@ -99,14 +101,23 @@ def create_app(
         app.state.state = state
         app.state.bus = bus
         app.state.runners = runners
+        # Only containers this gateway created are its to remove: an injected
+        # worker (tests, or a backend that is not docker) owns its lifecycle.
+        reclaimer = sandbox
+        if reclaimer is None and worker is None:
+            reclaimer = SandboxReclaimer()
+        app.state.sandbox = reclaimer
         if planner is not None:
             app.state.runner = DAGScheduler(
                 state, bus, app.state.worker,
                 planner=planner, verifier=verifier,
                 max_concurrency=cfg.max_concurrency,
+                sandbox=reclaimer,
             )
         else:
-            app.state.runner = LinearTaskRunner(state, bus, app.state.worker)
+            app.state.runner = LinearTaskRunner(
+                state, bus, app.state.worker, sandbox=reclaimer
+            )
         yield
         # Cancel in-flight runners and let them finish before the backends close,
         # so no runner writes state to a closed store and nothing is left in
@@ -124,6 +135,10 @@ def create_app(
                 await bus.publish(
                     _event(task_id, "task.cancelled", {"error": "gateway shutting down"})
                 )
+                # The cancelled runner never reached its own terminal cleanup,
+                # so its container would outlive the process by days.
+                if reclaimer is not None:
+                    await reclaimer.destroy_for_task(state, leftover)
         # Spans of tasks that never published a terminal event would stay open,
         # and anything the SDK still buffers is dropped when the process exits.
         tracer = getattr(bus, "tracer", None)

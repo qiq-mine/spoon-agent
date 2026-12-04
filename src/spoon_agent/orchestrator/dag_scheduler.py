@@ -26,6 +26,7 @@ from spoon_agent.worker.runner import (
     HITL_WAITING_EVENT,
     WorkerRunner,
 )
+from spoon_agent.worker.sandbox import SandboxReclaimer
 
 
 class DAGScheduler:
@@ -47,6 +48,7 @@ class DAGScheduler:
         profiles: dict[str, WorkerProfile] | None = None,
         max_concurrency: int = 4,
         max_replans: int = 1,
+        sandbox: SandboxReclaimer | None = None,
     ) -> None:
         self._state = state
         self._bus = bus
@@ -56,6 +58,7 @@ class DAGScheduler:
         self._profiles = profiles or DEFAULT_PROFILES
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._max_replans = max_replans
+        self._sandbox = sandbox
 
     async def _publish(
         self, task_id: str, event_type: str, payload: dict[str, Any] | None = None,
@@ -284,4 +287,8 @@ class DAGScheduler:
         await self._state.save_plan(plan)
         await self._state.save_task(task)
         await self._publish(task.id, event_type, payload or {})
+        # Every terminal path funnels through here, so this is the one place
+        # the task's container can be given back to the host.
+        if self._sandbox is not None:
+            await self._sandbox.destroy_for_task(self._state, task)
         return status
