@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shlex
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from contextvars import ContextVar
@@ -23,7 +24,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS
+from spoon_agent.config.profiles import (
+    DEFAULT_VERIFY_COMMANDS,
+    RECOMMENDED_SANDBOX_IMAGE,
+    current_sandbox_image,
+)
 from spoon_agent.models.domain import Artifact, PlanGraph, Step, Task
 from spoon_agent.worker.sandbox import resolve_docker_backend
 
@@ -45,10 +50,17 @@ SANDBOX_UNAVAILABLE_EXIT_CODE = 125
 # an event payload and a log line; pytest tracebacks run to megabytes.
 MAX_DIAGNOSTIC_OUTPUT = 2000
 
-FailureKind = Literal["command_failed", "sandbox_unavailable", "no_runner", "deliverable"]
+FailureKind = Literal[
+    "command_failed", "sandbox_unavailable", "no_runner", "missing_tool", "deliverable"
+]
 # An infrastructure fault: the deliverable was never judged, so "code is wrong"
 # and "verification could not run" must not look alike to an operator.
-INFRASTRUCTURE_KINDS = frozenset({"sandbox_unavailable", "no_runner"})
+# `missing_tool` is the sandbox image lacking pytest/ruff, not a failing test.
+INFRASTRUCTURE_KINDS = frozenset({"sandbox_unavailable", "no_runner", "missing_tool"})
+
+# Binaries the default allowlist expects. Only these are eligible for the
+# in-sandbox pip bootstrap; anything else missing stays a missing-tool fault.
+_BOOTSTRAP_PACKAGES = {"pytest": "pytest", "ruff": "ruff"}
 
 
 @dataclass(frozen=True)
@@ -269,10 +281,17 @@ class CodeVerifier:
     """Verifies code-engineering tasks by executing allowlisted commands."""
 
     def __init__(
-        self, runner: CommandRunner | None = None, policy: CommandPolicy | None = None
+        self,
+        runner: CommandRunner | None = None,
+        policy: CommandPolicy | None = None,
+        *,
+        bootstrap: bool = False,
     ) -> None:
         self._runner = runner or UnavailableCommandRunner()
         self._policy = policy or CommandPolicy()
+        # Off unless the operator's serve wiring turns it on. Unit tests that
+        # assert the exact command list must not grow probe or pip calls.
+        self._bootstrap = bootstrap
 
     @property
     def policy(self) -> CommandPolicy:
@@ -293,12 +312,98 @@ class CodeVerifier:
 
     async def _run_commands(self, task: Task) -> bool:
         cwd = task.workspace_dir or "."
-        for command in self._commands(task):
+        commands = self._commands(task)
+        if self._bootstrap:
+            missing = await ensure_acceptance_tools(self._runner, task, commands)
+            if missing is not None:
+                record_verification_failure(missing)
+                return False
+        for command in commands:
             result = await self._runner.run(command, cwd)
             if result.exit_code != 0:
                 record_verification_failure(command_failure(task, command, result))
                 return False
         return True
+
+
+def _executable(command: str) -> str:
+    try:
+        token = shlex.split(command)[0]
+    except ValueError:
+        token = command.split()[0] if command.split() else command
+    return Path(token).name
+
+
+def _looks_like_missing_executable(command: str, output: str) -> bool:
+    text = output.lower()
+    binary = _executable(command).lower()
+    return (
+        "command not found" in text
+        or f"{binary}: not found" in text
+        or "no module named" in text
+    )
+
+
+def _missing_tool_reason(binaries: list[str]) -> str:
+    names = ", ".join(binaries)
+    image = current_sandbox_image()
+    return (
+        f"sandbox image {image!r} does not provide {names}. "
+        f"This is a missing tool, not a failing test. "
+        f"Build docker/sandbox/Dockerfile and set "
+        f"SPOON_SANDBOX_IMAGE={RECOMMENDED_SANDBOX_IMAGE}, "
+        f"or leave SPOON_SANDBOX_BOOTSTRAP_TOOLS on so the sandbox can "
+        f"pip-install them (the container needs network for that)."
+    )
+
+
+async def ensure_acceptance_tools(
+    runner: CommandRunner, task: Task, commands: list[str]
+) -> VerificationFailure | None:
+    """Install pytest/ruff inside the sandbox when the allowlist needs them.
+
+    Returns a failure when the tools are missing and cannot be installed.
+    Never runs on the host: `runner` is the sandbox runner the verifier was given.
+    The caller decides whether bootstrap is enabled for this verifier.
+    """
+    cwd = task.workspace_dir or "."
+    missing: list[str] = []
+    for command in commands:
+        binary = _executable(command)
+        if binary not in _BOOTSTRAP_PACKAGES:
+            continue
+        probe = await runner.run(f"command -v {binary}", cwd)
+        if not probe.executed:
+            return command_failure(task, command, probe)
+        if probe.exit_code != 0:
+            missing.append(binary)
+    if not missing:
+        return None
+    packages = " ".join(_BOOTSTRAP_PACKAGES[name] for name in dict.fromkeys(missing))
+    install = f"python -m pip install --disable-pip-version-check -q {packages}"
+    installed = await runner.run(install, cwd)
+    if not installed.executed or installed.exit_code != 0:
+        return VerificationFailure(
+            kind="missing_tool",
+            reason=_missing_tool_reason(missing),
+            command=install,
+            exit_code=installed.exit_code,
+            output=_truncate_output(installed.output),
+        )
+    still = []
+    for binary in dict.fromkeys(missing):
+        probe = await runner.run(f"command -v {binary}", cwd)
+        if probe.exit_code != 0:
+            still.append(binary)
+    if still:
+        return VerificationFailure(
+            kind="missing_tool",
+            reason=_missing_tool_reason(still),
+            command=install,
+            exit_code=installed.exit_code,
+            output=_truncate_output(installed.output),
+        )
+    return None
 
 
 def command_failure(task: Task, command: str, result: CommandResult) -> VerificationFailure:
@@ -310,6 +415,14 @@ def command_failure(task: Task, command: str, result: CommandResult) -> Verifica
     once looked like a code defect.
     """
     output = _truncate_output(result.output)
+    if result.executed and _looks_like_missing_executable(command, result.output):
+        return VerificationFailure(
+            kind="missing_tool",
+            reason=_missing_tool_reason([_executable(command)]),
+            command=command,
+            exit_code=result.exit_code,
+            output=output,
+        )
     if result.executed:
         return VerificationFailure(
             kind="command_failed",

@@ -8,7 +8,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from spoon_agent.config.profiles import DEFAULT_VERIFY_COMMANDS, ModelEndpoint
+from spoon_agent.config.profiles import (
+    DEFAULT_SANDBOX_IMAGE,
+    DEFAULT_VERIFY_COMMANDS,
+    ModelEndpoint,
+)
 from spoon_agent.observability.langfuse_hook import LangfuseTracer, TracedEventBus
 from spoon_agent.state.base import EventBus, StateStore
 
@@ -27,6 +31,19 @@ class Settings(BaseModel):
     langfuse_host: str = ""
     max_concurrency: int = 4
     verify_commands: list[str] = Field(default_factory=lambda: list(DEFAULT_VERIFY_COMMANDS))
+    sandbox_image: str = DEFAULT_SANDBOX_IMAGE
+    # When an acceptance command's binary is missing, pip-install pytest/ruff
+    # inside the task sandbox once. A failed install is a missing-tool fault,
+    # never a silent pass and never a host-shell fallback.
+    sandbox_bootstrap_tools: bool = True
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+        ]
+    )
     model_base_url: str = ""
     model_api_key: str = ""
     model_id: str = ""
@@ -48,6 +65,14 @@ class Settings(BaseModel):
             langfuse_host=os.environ.get("LANGFUSE_HOST", ""),
             max_concurrency=int(os.environ.get("SPOON_MAX_CONCURRENCY", "4")),
             verify_commands=_split_commands(os.environ.get("SPOON_VERIFY_COMMANDS")),
+            sandbox_image=os.environ.get("SPOON_SANDBOX_IMAGE", DEFAULT_SANDBOX_IMAGE),
+            sandbox_bootstrap_tools=_env_bool(
+                os.environ.get("SPOON_SANDBOX_BOOTSTRAP_TOOLS"), default=True
+            ),
+            cors_origins=_split_csv(
+                os.environ.get("SPOON_CORS_ORIGINS"),
+                cls.model_fields["cors_origins"].default_factory(),
+            ),
             model_base_url=_first_env("SPOON_MODEL_BASE_URL", "BASE_URL"),
             model_api_key=_first_env("SPOON_MODEL_API_KEY", "API_KEY"),
             model_id=_first_env("SPOON_MODEL_ID", "MODEL_ID"),
@@ -97,6 +122,19 @@ def _first_env(*names: str) -> str:
         if value:
             return value
     return ""
+
+
+def _env_bool(raw: str | None, *, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _split_csv(raw: str | None, default: list[str]) -> list[str]:
+    if raw is None:
+        return list(default)
+    origins = [part.strip() for part in raw.split(",") if part.strip() and part.strip() != "*"]
+    return origins or list(default)
 
 
 def _split_commands(raw: str | None) -> list[str]:

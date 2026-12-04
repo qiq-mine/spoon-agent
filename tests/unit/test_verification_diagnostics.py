@@ -115,13 +115,21 @@ async def test_an_unreachable_sandbox_is_an_infrastructure_fault() -> None:
     assert "docker daemon unreachable" in failure.output
 
 
-async def test_a_real_127_inside_the_sandbox_is_still_a_code_failure() -> None:
-    """The sentinel codes only mean 'not executed' when the runner says so.
+async def test_a_missing_binary_is_not_a_code_failure() -> None:
+    """python:3.12-slim has no pytest. That must not look like a failing suite."""
+    runner = StubRunner(
+        CommandResult(exit_code=127, output="bash: line 1: pytest: command not found\n")
+    )
+    failure = await _fail(CodeVerifier(runner=runner), Task(goal="g"))
 
-    A slim image without pytest exits 127 for real; calling that an
-    infrastructure fault would send operators after docker instead of the image.
-    """
-    runner = StubRunner(CommandResult(exit_code=127, output="pytest: not found"))
+    assert failure.kind == "missing_tool"
+    assert failure.infrastructure is True
+    assert "SPOON_SANDBOX_IMAGE" in failure.reason
+    assert "docker/sandbox/Dockerfile" in failure.reason
+
+
+async def test_a_program_that_exits_127_is_still_a_code_failure() -> None:
+    runner = StubRunner(CommandResult(exit_code=127, output="script aborted"))
     failure = await _fail(CodeVerifier(runner=runner), Task(goal="g"))
 
     assert failure.kind == "command_failed"

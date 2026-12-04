@@ -8,7 +8,7 @@ from typing import Any
 import uvicorn
 
 from spoon_agent import __version__
-from spoon_agent.config import Settings, load_env_file
+from spoon_agent.config import Settings, configure_sandbox, load_env_file
 
 
 def build_runtime(settings: Settings) -> dict[str, Any]:
@@ -17,6 +17,9 @@ def build_runtime(settings: Settings) -> dict[str, Any]:
     Without an endpoint there is nothing to plan with, so the gateway must keep
     running in linear mode and say so on /health rather than pretend to plan.
     """
+    configure_sandbox(
+        image=settings.sandbox_image, bootstrap_tools=settings.sandbox_bootstrap_tools
+    )
     endpoint = settings.endpoint()
     if endpoint is None:
         return {}
@@ -38,6 +41,7 @@ def build_runtime(settings: Settings) -> dict[str, Any]:
                 # The operator's allowlist is the only source of acceptance
                 # commands; CodeVerifier's own default would silently ignore it.
                 policy=CommandPolicy(allowed=settings.verify_commands),
+                bootstrap=settings.sandbox_bootstrap_tools,
             )
         ),
     }
