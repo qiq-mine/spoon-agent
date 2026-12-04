@@ -62,7 +62,9 @@ class LinearTaskRunner:
         task.status = TaskStatus.RUNNING
         await self._state.save_task(task)
         await self._state.save_plan(plan)
-        await self._publish(task.id, "task.started", {"scenario": task.scenario})
+        await self._publish(
+            task.id, "task.started", {"scenario": task.scenario, "goal": task.goal}
+        )
         await self._publish(task.id, "step.started", {"title": step.title}, step_id=step.id)
 
         profile = self._profiles.get(role) or self._profiles["coder"]

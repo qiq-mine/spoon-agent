@@ -41,6 +41,8 @@ spoon-agent serve --help
 
 模型调用不自行实现 OpenAI 客户端：planner 走 nano-harness 的 `build_chat_model`（`HarnessLLMClient`），worker 侧由 `HarnessWorkerAdapter` 用同一个 endpoint 构造 `HarnessAgentConfig.providers`。
 
+**追踪（可选）**：安装 `pip install -e ".[observability]"` 并设置 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`（可选 `LANGFUSE_HOST`）后，事件总线会被 `TracedEventBus` 包装，按 `task_id` 聚合成一条 Langfuse trace（input 为任务目标，规划与验收阶段各成 span，worker token 汇总为步骤输出）。extra 钉在 `langfuse>=2,<3`：hook 用的是 2.x 的 `client.trace()` / `trace.span()`，3.x 换成 `start_observation` 后异常会被吞掉，表现为「有追踪但面板为空」。任务终态与网关关闭都会结束未完成的 span 并 flush。
+
 `tests/evals/run_evals.py` 的代码套件会先探测 `/health`；当 `execution_mode` 不是 `dag` 或 `task_verification` 为 false 时，用例直接判失败并写明原因，不会出现「完成了所以算通过」的假阳性。
 
 架构设计详见 [docs/architecture.md](docs/architecture.md)，开发实施计划详见 [docs/implementation-plan.md](docs/implementation-plan.md)。

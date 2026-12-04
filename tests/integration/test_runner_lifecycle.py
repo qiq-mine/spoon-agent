@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from spoon_agent.config.profiles import WorkerProfile
 from spoon_agent.gateway.app import create_app
 from spoon_agent.models.domain import Event, Step, Task, TaskStatus
+from spoon_agent.observability.langfuse_hook import LangfuseTracer, TracedEventBus
 from spoon_agent.state.sqlite import SqliteEventBus, SqliteStateStore
 
 
@@ -126,3 +128,80 @@ async def test_shutdown_cancels_tasks_that_are_still_running(deps) -> None:
     assert stored is not None and stored.status == TaskStatus.CANCELLED
     assert "task.cancelled" in await _event_types(bus, task_id)
     assert app.state.runners == {}
+
+
+class _FakeSpan:
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.ended: dict[str, Any] | None = None
+
+    def end(self, **kwargs: Any) -> None:
+        self.ended = kwargs
+
+
+class _FakeTrace:
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.spans: list[_FakeSpan] = []
+        self.updates: list[dict[str, Any]] = []
+
+    def span(self, **kwargs: Any) -> _FakeSpan:
+        span = _FakeSpan(**kwargs)
+        self.spans.append(span)
+        return span
+
+    def event(self, **kwargs: Any) -> None:
+        pass
+
+    def update(self, **kwargs: Any) -> None:
+        self.updates.append(kwargs)
+
+
+class _FakeLangfuse:
+    def __init__(self) -> None:
+        self.traces: list[_FakeTrace] = []
+        self.flushes = 0
+
+    def trace(self, **kwargs: Any) -> _FakeTrace:
+        trace = _FakeTrace(**kwargs)
+        self.traces.append(trace)
+        return trace
+
+    def flush(self) -> None:
+        self.flushes += 1
+
+
+class _SpyTracer(LangfuseTracer):
+    def __init__(self, client: Any) -> None:
+        super().__init__(client=client)
+        self.closes = 0
+
+    def close(self) -> None:
+        self.closes += 1
+        super().close()
+
+
+async def test_shutdown_ends_open_spans_and_closes_the_tracer(deps) -> None:
+    state, inner = deps
+    client = _FakeLangfuse()
+    tracer = _SpyTracer(client)
+    app = create_app(state=state, bus=TracedEventBus(inner, tracer), worker=BlockingWorker())
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            task_id = (await http.post("/api/tasks", json={"goal": "slow"})).json()["id"]
+            for _ in range(200):
+                if client.traces and client.traces[0].spans:
+                    break
+                await asyncio.sleep(0.01)
+            assert task_id in app.state.runners
+            # The step is genuinely in flight, so its span is still open.
+            assert client.traces[0].spans[0].ended is None
+
+    assert client.traces[0].kwargs["input"] == "slow"
+    step_span = client.traces[0].spans[0]
+    # The interrupted step never emitted a terminal event of its own.
+    assert step_span.ended is not None and step_span.ended["level"] == "WARNING"
+    assert tracer.closes == 1
+    assert client.flushes >= 1

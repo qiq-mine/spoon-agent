@@ -70,13 +70,15 @@ class DAGScheduler:
                 raise PlanningError("no plan provided and no planner configured")
             task.status = TaskStatus.PLANNING
             await self._state.save_task(task)
-            await self._publish(task.id, "task.planning", {})
+            await self._publish(task.id, "task.planning", {"goal": task.goal})
             plan = await self._planner.plan(task)
 
         task.status = TaskStatus.RUNNING
         await self._state.save_task(task)
         await self._state.save_plan(plan)
-        await self._publish(task.id, "task.started", {"scenario": task.scenario})
+        await self._publish(
+            task.id, "task.started", {"scenario": task.scenario, "goal": task.goal}
+        )
 
         replans_used = 0
         while True:

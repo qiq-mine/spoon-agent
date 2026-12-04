@@ -21,11 +21,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+observability = [
+    # The tracer calls client.trace()/trace.span()/span.end(); langfuse 3.x
+    # replaced them with start_observation and every failure is swallowed, so
+    # the wrong major version would look like working tracing.
+    "langfuse>=2,<3",
+]
 cluster = [
     "psycopg[binary]>=3.2",
     "redis>=5.2",
 ]
 dev = [
+    "spoon-agent[observability]",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.6",

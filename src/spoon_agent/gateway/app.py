@@ -120,6 +120,11 @@ def create_app(
                 await bus.publish(
                     _event(task_id, "task.cancelled", {"error": "gateway shutting down"})
                 )
+        # Spans of tasks that never published a terminal event would stay open,
+        # and anything the SDK still buffers is dropped when the process exits.
+        tracer = getattr(bus, "tracer", None)
+        if tracer is not None:
+            tracer.close()
         if owns_state and hasattr(state, "aclose"):
             await state.aclose()
         inner_bus = getattr(bus, "_inner", bus)
