@@ -23,6 +23,7 @@ def build_runtime(settings: Settings) -> dict[str, Any]:
 
     from spoon_agent.orchestrator import (
         CodeVerifier,
+        CommandPolicy,
         LLMPlanner,
         SandboxCommandRunner,
         ScenarioVerifier,
@@ -31,7 +32,14 @@ def build_runtime(settings: Settings) -> dict[str, Any]:
 
     return {
         "planner": LLMPlanner(HarnessLLMClient(endpoint)),
-        "verifier": ScenarioVerifier(code=CodeVerifier(runner=SandboxCommandRunner())),
+        "verifier": ScenarioVerifier(
+            code=CodeVerifier(
+                runner=SandboxCommandRunner(),
+                # The operator's allowlist is the only source of acceptance
+                # commands; CodeVerifier's own default would silently ignore it.
+                policy=CommandPolicy(allowed=settings.verify_commands),
+            )
+        ),
     }
 
 

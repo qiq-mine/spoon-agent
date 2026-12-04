@@ -55,6 +55,32 @@ def test_build_runtime_wires_planner_and_sandbox_verifier() -> None:
     assert isinstance(runner, SandboxCommandRunner)
 
 
+async def test_configured_verify_commands_are_the_ones_executed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: SPOON_VERIFY_COMMANDS used to be parsed and then ignored."""
+    from spoon_agent.models.domain import PlanGraph, Task
+    from spoon_agent.orchestrator import SandboxCommandRunner
+    from spoon_agent.orchestrator.verifier import CommandResult
+
+    executed: list[str] = []
+
+    async def fake_run(self, command: str, cwd: str) -> CommandResult:
+        executed.append(command)
+        return CommandResult(exit_code=0, output="")
+
+    monkeypatch.setattr(SandboxCommandRunner, "run", fake_run)
+    settings = Settings(
+        model_base_url="https://llm.test/v1", model_api_key="k", model_id="m1",
+        verify_commands=["python -V"],
+    )
+    verifier = cli_main.build_runtime(settings)["verifier"]
+    task = Task(goal="g", scenario="code_engineering", workspace_dir="/tmp/ws")
+
+    assert await verifier.verify_task(task, PlanGraph(task_id=task.id, steps=[]), []) is True
+    assert executed == ["python -V"]
+
+
 def test_serve_without_model_config_builds_an_app(tmp_path: Path, monkeypatch) -> None:
     recorded = _capture_uvicorn(monkeypatch)
     missing = tmp_path / "absent.env"
