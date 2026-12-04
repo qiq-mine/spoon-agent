@@ -12,6 +12,7 @@ import asyncio
 import json
 from collections import defaultdict
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -90,13 +91,32 @@ async def _open(db_path: str | Path) -> aiosqlite.Connection:
     path = Path(db_path)
     if str(path) != ":memory:" and path.parent != Path(""):
         path.parent.mkdir(parents=True, exist_ok=True)
-    db = await aiosqlite.connect(path)
+    # Autocommit: the state store and the event bus open separate connections to
+    # the same file, and sqlite3's implicit transaction would stay open (holding
+    # the single WAL write lock) if a coroutine were cancelled between an INSERT
+    # and its commit — every later write would then block until busy_timeout.
+    db = await aiosqlite.connect(path, isolation_level=None)
     db.row_factory = aiosqlite.Row
     await db.execute("PRAGMA journal_mode=WAL")
     await db.execute("PRAGMA busy_timeout=5000")
     await db.executescript(_SCHEMA)
     await db.commit()
     return db
+
+
+@asynccontextmanager
+async def _atomic(db: aiosqlite.Connection) -> AsyncIterator[aiosqlite.Connection]:
+    """Explicit transaction for the multi-statement writes autocommit no longer
+    groups. Cancellation between BEGIN and COMMIT still strands a transaction,
+    but the window is one call instead of every publish."""
+    await db.execute("BEGIN")
+    try:
+        yield db
+    except BaseException:
+        with suppress(Exception):
+            await db.execute("ROLLBACK")
+        raise
+    await db.execute("COMMIT")
 
 
 class SqliteStateStore:
@@ -110,6 +130,9 @@ class SqliteStateStore:
         self._db_path = str(Path(db_path).expanduser())
         self._workspace_root = Path(workspace_root or DEFAULT_WORKSPACE_ROOT).expanduser()
         self._db: aiosqlite.Connection | None = None
+        # Concurrent callers share one connection; multi-statement writes must
+        # not overlap or the second BEGIN fails inside the first transaction.
+        self._write_lock = asyncio.Lock()
 
     async def init(self) -> None:
         if self._db is None:
@@ -165,26 +188,28 @@ class SqliteStateStore:
     # -- plans & steps ---------------------------------------------------------
 
     async def save_plan(self, plan: PlanGraph) -> None:
-        await self.db.execute(
-            """INSERT INTO plans (task_id, version, data) VALUES (?, ?, ?)
-               ON CONFLICT(task_id) DO UPDATE SET version=excluded.version, data=excluded.data""",
-            (plan.task_id, plan.version, plan.model_dump_json()),
-        )
-        for step in plan.steps:
+        async with self._write_lock, _atomic(self.db):
             await self.db.execute(
-                """INSERT INTO steps (task_id, step_id, status, depends_on, data)
-                   VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT(task_id, step_id) DO UPDATE SET
-                     status=excluded.status, depends_on=excluded.depends_on, data=excluded.data""",
-                (
-                    plan.task_id,
-                    step.id,
-                    str(step.status),
-                    json.dumps(step.depends_on),
-                    step.model_dump_json(),
-                ),
+                """INSERT INTO plans (task_id, version, data) VALUES (?, ?, ?)
+                   ON CONFLICT(task_id) DO UPDATE SET
+                     version=excluded.version, data=excluded.data""",
+                (plan.task_id, plan.version, plan.model_dump_json()),
             )
-        await self.db.commit()
+            for step in plan.steps:
+                await self.db.execute(
+                    """INSERT INTO steps (task_id, step_id, status, depends_on, data)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(task_id, step_id) DO UPDATE SET
+                         status=excluded.status, depends_on=excluded.depends_on,
+                         data=excluded.data""",
+                    (
+                        plan.task_id,
+                        step.id,
+                        str(step.status),
+                        json.dumps(step.depends_on),
+                        step.model_dump_json(),
+                    ),
+                )
 
     async def get_plan(self, task_id: str) -> PlanGraph | None:
         cursor = await self.db.execute("SELECT data FROM plans WHERE task_id = ?", (task_id,))
