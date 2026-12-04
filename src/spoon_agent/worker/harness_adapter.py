@@ -37,10 +37,12 @@ EVENT_TYPE_MAP = {
     "tool_call_chunk": "worker.tool_call",
     "tool_result": "worker.tool_result",
     "usage": "worker.usage",
-    "state_update": "worker.state_update",
-    "state_snapshot": "worker.state_snapshot",
     "custom": "worker.custom",
 }
+
+# Graph-internal state. Nothing downstream consumes it and it carries the whole
+# message history, so it stays inside the worker instead of flooding the bus.
+DROPPED_CHUNK_TYPES = frozenset({"state_update", "state_snapshot"})
 
 HITL_CHUNK_TYPE = "hitl_required"
 
@@ -80,6 +82,32 @@ def normalize_chunk(chunk: Any) -> tuple[str, dict[str, Any]]:
     if "content" in data and "text" not in data:
         data["text"] = data.pop("content")
     return etype, data
+
+
+def json_safe(value: Any) -> Any:
+    """Recursively turn a chunk payload into JSON-serializable data.
+
+    nano-harness payloads can carry langchain message objects and other runtime
+    objects, while the event bus publishes with `json.dumps`. Passing such a
+    payload through used to fail the step instead of reporting it.
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    content = getattr(value, "content", None)
+    if content is not None:
+        # langchain messages: keep the role and the text, drop the object.
+        return {
+            "type": str(getattr(value, "type", type(value).__name__)),
+            "content": json_safe(content),
+        }
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        return json_safe(dump())
+    return str(value)
 
 
 def harness_config_kwargs(harness: Any, config: dict[str, Any]) -> dict[str, Any]:
@@ -227,6 +255,9 @@ class HarnessWorkerAdapter:
             decision: dict[str, Any] | None = None
             async for chunk in stream:
                 etype, data = normalize_chunk(chunk)
+                if etype in DROPPED_CHUNK_TYPES:
+                    continue
+                data = json_safe(data)
                 if etype != HITL_CHUNK_TYPE:
                     mapped = EVENT_TYPE_MAP.get(etype, f"worker.{etype}")
                     yield self._event(task, step, mapped, data)

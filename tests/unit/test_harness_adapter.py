@@ -10,6 +10,7 @@ stream methods are async generator functions (called, not awaited) and
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -246,7 +247,6 @@ async def test_run_step_maps_every_native_event_type(
         {"type": "tool_call_chunk", "tool": "shell", "args": {"cmd": "ls"}},
         {"type": "tool_result", "tool": "shell", "output": "ok"},
         {"type": "usage", "input_tokens": 3, "output_tokens": 4},
-        {"type": "state_snapshot", "state": {}},
         {"type": "custom", "name": "progress", "value": 0.5},
         {"type": "something_new", "detail": "x"},
     ])
@@ -255,12 +255,56 @@ async def test_run_step_maps_every_native_event_type(
 
     assert [e.event_type for e in events] == [
         "worker.token", "worker.reasoning", "worker.tool_call", "worker.tool_result",
-        "worker.usage", "worker.state_snapshot", "worker.custom", "worker.something_new",
+        "worker.usage", "worker.custom", "worker.something_new",
     ]
     assert all(e.task_id == task.id and e.step_id == step.id for e in events)
     assert events[0].payload == {"text": "hello", "node": "agent"}
     assert agent.requests[0]["thread_id"] == thread_id_for(task, step)
     assert "Task goal: test goal" in agent.requests[0]["messages"]
+
+
+async def test_graph_state_events_are_not_published(
+    tmp_path: Path, store: SqliteStateStore
+) -> None:
+    """Nothing consumes them and they carry the entire message history."""
+    agent = FakeAgent([
+        {"type": "state_snapshot", "data": {"messages": ["a", "b"]}},
+        {"type": "token", "content": "kept"},
+        {"type": "state_update", "node": "Middleware", "data": None},
+    ])
+    events = await _run(_adapter(store, agent), _task(tmp_path), Step(title="t", goal="g"))
+    assert [e.event_type for e in events] == ["worker.token"]
+
+
+async def test_payloads_survive_the_json_event_bus(
+    tmp_path: Path, store: SqliteStateStore
+) -> None:
+    """Regression: langchain message objects in a payload used to fail the step."""
+
+    class Message:
+        type = "human"
+
+        def __init__(self, content: Any) -> None:
+            self.content = content
+
+    agent = FakeAgent([
+        {
+            "type": "tool_result",
+            "tool": "write_file",
+            "messages": [Message("Task goal: ..."), Message([{"type": "text", "text": "hi"}])],
+            "meta": {"path": Path("/tmp/x"), "count": 2},
+        },
+    ])
+    events = await _run(_adapter(store, agent), _task(tmp_path), Step(title="t", goal="g"))
+
+    payload = events[0].payload
+    assert json.loads(json.dumps(payload)) == payload
+    assert payload["messages"] == [
+        {"type": "human", "content": "Task goal: ..."},
+        {"type": "human", "content": [{"type": "text", "text": "hi"}]},
+    ]
+    assert payload["meta"]["count"] == 2
+    assert payload["tool"] == "write_file"
 
 
 async def test_run_step_handles_object_chunks(tmp_path: Path, store: SqliteStateStore) -> None:
