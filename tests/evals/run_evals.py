@@ -3,9 +3,14 @@
 and scores outcomes.
 
 Research cases are scored by fetching report artifacts and checking required
-sections plus citation counts (independent of agent self-reports). Code cases
-are scored by the server-side verifier gate: a task only reaches `completed`
-when acceptance commands exited 0.
+sections plus citation counts (independent of agent self-reports).
+
+Code cases can only be scored from the server's own capability report: a task
+reaching `completed` proves nothing unless the gateway actually executes
+`verify_commands`. `GET /health` exposes `execution_mode` and
+`task_verification`; when either is missing the case is failed with the reason
+spelled out. A default `spoon-agent serve` process runs linear execution with
+no verifier, so it fails the code suite rather than passing it vacuously.
 
 Usage:
     python tests/evals/run_evals.py --base-url http://127.0.0.1:8080 \
@@ -96,20 +101,40 @@ def score_research(base_url: str, case: dict, task: dict) -> dict:
     return result
 
 
-def score_code(case: dict, task: dict) -> dict:
-    # The gateway-side Verifier gates completion on acceptance command exit
-    # codes, so a completed task means verify_commands passed in the sandbox.
-    passed = task.get("status") == "completed"
+def fetch_capabilities(base_url: str) -> dict:
+    """Read what the target gateway actually does before trusting any status."""
+    try:
+        caps = _http("GET", f"{base_url}/health")
+    except Exception as exc:  # noqa: BLE001 - reported as a scoring failure
+        return {"error": f"health probe failed: {exc}"}
+    return caps if isinstance(caps, dict) else {}
+
+
+def score_code(case: dict, task: dict, caps: dict) -> dict:
+    reasons: list[str] = []
+    if caps.get("error"):
+        reasons.append(str(caps["error"]))
+    if caps.get("execution_mode") != "dag":
+        reasons.append(
+            f"gateway execution_mode={caps.get('execution_mode')!r}: only the DAG scheduler "
+            "runs verify_commands, so a terminal status proves nothing"
+        )
+    if not caps.get("task_verification"):
+        reasons.append("gateway reports task_verification inactive: verify_commands never ran")
+    if task.get("status") != "completed":
+        reasons.append(f"task status {task.get('status')}")
     return {
         "case": case["id"],
         "status": task.get("status"),
-        "passed": passed,
-        "reasons": [] if passed else [f"task status {task.get('status')}"],
+        "passed": not reasons,
+        "reasons": reasons,
     }
 
 
 def run_suite(base_url: str, suite: str, timeout: float) -> list[dict]:
     cases = json.loads((HERE / f"{suite}_cases.json").read_text(encoding="utf-8"))
+    caps = fetch_capabilities(base_url)
+    print(f"[{suite}] gateway capabilities: {caps}", flush=True)
     results = []
     for case in cases:
         print(f"[{suite}] submit {case['id']}: {case['prompt'][:48]}...", flush=True)
@@ -118,7 +143,7 @@ def run_suite(base_url: str, suite: str, timeout: float) -> list[dict]:
         score = (
             score_research(base_url, case, task)
             if suite == "research"
-            else score_code(case, task)
+            else score_code(case, task, caps)
         )
         score["task_id"] = task_id
         results.append(score)

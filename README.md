@@ -21,6 +21,21 @@
 ```bash
 pip install -e ".[dev]"
 pytest
+spoon-agent serve --help
 ```
+
+### 当前默认入口的实际行为
+
+`spoon-agent serve` 启动的网关**按单步线性方式执行每个任务**（`LinearTaskRunner`）。
+
+本包不附带 LLM planner 后端，`LLMPlanner` 需要调用方注入实现了 `complete(prompt) -> str` 的客户端。因此 DAG 并行调度与任务级验收只有在嵌入方通过 `create_app(planner=..., verifier=...)` 注入时才会生效；只有 planner 而没有 verifier、或只有 verifier 而没有 planner，验收都不会执行。
+
+`GET /health` 返回该进程真实生效的能力，客户端与评测脚本必须据此判断，而不是把任务终态当作「已通过验收」：
+
+```json
+{"status": "ok", "version": "0.1.0", "execution_mode": "linear", "task_verification": false}
+```
+
+`tests/evals/run_evals.py` 的代码套件会先探测 `/health`；当 `execution_mode` 不是 `dag` 或 `task_verification` 为 false 时，用例直接判失败并写明原因，不会出现「完成了所以算通过」的假阳性。
 
 架构设计详见 [docs/architecture.md](docs/architecture.md)，开发实施计划详见 [docs/implementation-plan.md](docs/implementation-plan.md)。

@@ -43,6 +43,43 @@ async def deps(tmp_path: Path):
     await bus.aclose()
 
 
+class StubVerifier:
+    """Verifier double; capability reporting only checks whether one is wired."""
+
+    async def verify_step(self, task, step, artifacts) -> bool:
+        return True
+
+    async def verify_task(self, task, plan, artifacts) -> bool:
+        return True
+
+
+async def probe_health(**kwargs) -> dict:
+    app = create_app(**kwargs)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return (await client.get("/health")).json()
+
+
+async def test_health_reports_linear_by_default() -> None:
+    caps = await probe_health()
+    assert caps["execution_mode"] == "linear"
+    assert caps["task_verification"] is False
+
+
+async def test_health_does_not_claim_verification_without_a_planner() -> None:
+    # The linear runner never invokes a verifier, so injecting one alone must
+    # not make the gateway advertise task-level verification.
+    caps = await probe_health(verifier=StubVerifier())
+    assert caps["execution_mode"] == "linear"
+    assert caps["task_verification"] is False
+
+
+async def test_health_reports_dag_and_verification_when_both_injected() -> None:
+    caps = await probe_health(planner=StubPlanner(), verifier=StubVerifier())
+    assert caps["execution_mode"] == "dag"
+    assert caps["task_verification"] is True
+
+
 async def test_gateway_runs_dag_plan(deps) -> None:
     state, bus = deps
     app = create_app(state=state, bus=bus, worker=FakeWorker(count=2), planner=StubPlanner())

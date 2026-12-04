@@ -65,6 +65,10 @@ def create_app(
     owns_state = state is None
     owns_bus = bus is None
     runners: dict[str, asyncio.Task] = {}
+    execution_mode = "dag" if planner is not None else "linear"
+    # Only DAGScheduler invokes the verifier; a verifier injected without a
+    # planner would never run, so it must not be reported as active.
+    task_verification = planner is not None and verifier is not None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -119,8 +123,18 @@ def create_app(
     )
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "version": __version__}
+    async def health() -> dict[str, Any]:
+        """Report the effective execution capabilities of this process.
+
+        Clients must read `execution_mode` / `task_verification` before
+        treating a terminal task status as evidence that work was verified.
+        """
+        return {
+            "status": "ok",
+            "version": __version__,
+            "execution_mode": execution_mode,
+            "task_verification": task_verification,
+        }
 
     @app.post("/api/tasks", status_code=201)
     async def create_task(body: TaskCreate) -> dict[str, Any]:
