@@ -11,6 +11,9 @@ import {
   createTask, getTask, listArtifacts, listTasks, resolveHitl,
 } from './api';
 import { eventsToChat } from './chat';
+import {
+  PREVIEW_MAX_CHARS, PreviewKind, codeFence, codeLanguage, previewKind,
+} from './preview';
 
 const { Sider, Header, Content } = Layout;
 
@@ -72,6 +75,15 @@ function buildPlanTree(task: TaskInfo | null): DataNode[] {
     .filter((n): n is DataNode => n !== null);
 }
 
+interface PreviewState {
+  name: string;
+  mime: string;
+  kind: PreviewKind;
+  language: string;
+  content: string;
+  truncated: boolean;
+}
+
 export default function Workbench() {
   const { message } = AntdApp.useApp();
   const [tasks, setTasks] = useState<TaskInfo[]>([]);
@@ -83,7 +95,7 @@ export default function Workbench() {
   const [goal, setGoal] = useState('');
   const [scenario, setScenario] = useState('general');
   const [submitting, setSubmitting] = useState(false);
-  const [preview, setPreview] = useState<{ name: string; content: string } | null>(null);
+  const [preview, setPreview] = useState<PreviewState | null>(null);
   const streamRef = useRef<TaskEventStream | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -162,10 +174,20 @@ export default function Workbench() {
 
   const previewArtifact = async (a: ArtifactInfo) => {
     if (!task) return;
+    const kind = previewKind(a.name, a.mime_type);
+    if (kind === 'binary') {
+      setPreview({ name: a.name, mime: a.mime_type, kind, language: '', content: '', truncated: false });
+      return;
+    }
     try {
       const resp = await fetch(artifactContentUrl(task.id, a.id));
       if (!resp.ok) throw new Error(`${resp.status}`);
-      setPreview({ name: a.name, content: await resp.text() });
+      const full = await resp.text();
+      setPreview({
+        name: a.name, mime: a.mime_type, kind, language: codeLanguage(a.name),
+        content: full.slice(0, PREVIEW_MAX_CHARS),
+        truncated: full.length > PREVIEW_MAX_CHARS,
+      });
     } catch (e) {
       message.error(`无法预览：${String(e)}`);
     }
@@ -402,10 +424,17 @@ export default function Workbench() {
       >
         {preview && (
           <div style={{ maxHeight: '60vh', overflow: 'auto' }}>
-            {/\.(md|markdown)$/i.test(preview.name) ? (
+            {preview.kind === 'binary' ? (
+              <Empty description={`二进制产物（${preview.mime || '未知类型'}）不支持预览，请下载后查看`} />
+            ) : preview.kind === 'markdown' ? (
               <Markdown>{preview.content}</Markdown>
             ) : (
-              <Markdown>{'```\n' + preview.content + '\n```'}</Markdown>
+              <Markdown>{codeFence(preview.content, preview.language)}</Markdown>
+            )}
+            {preview.truncated && (
+              <Typography.Text type="secondary">
+                文件较长，仅预览前 {PREVIEW_MAX_CHARS} 个字符，请下载查看完整内容。
+              </Typography.Text>
             )}
           </div>
         )}
