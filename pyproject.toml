@@ -14,6 +14,10 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "pydantic>=2.9",
     "aiosqlite>=0.20",
+    # langchain-openai 1.x hands httpx.Timeout to the openai client; openai 3
+    # moved to httpx2 and rejects it, so ChatOpenAI cannot even be constructed.
+    # Lift this ceiling once langchain-openai supports openai 3.
+    "openai>=2.45,<3",
 ]
 
 [project.optional-dependencies]

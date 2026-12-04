@@ -86,6 +86,15 @@ async def test_complete_handles_string_content() -> None:
     assert await client.complete("hi") == "plain answer"
 
 
+def test_chat_model_constructs_against_the_pinned_openai() -> None:
+    """Regression: with openai 3.x this raised TypeError before any request."""
+    pytest.importorskip("langchain_openai")
+    client = HarnessLLMClient(
+        ModelEndpoint(base_url="https://llm.test/v1", api_key="k", model="m1")
+    )
+    assert client.model.model_name == "m1"
+
+
 def test_model_is_built_from_the_endpoint_once(monkeypatch: pytest.MonkeyPatch) -> None:
     factory = pytest.importorskip("nano_harness.llm.factory")
     built: list[tuple[Any, Any]] = []
