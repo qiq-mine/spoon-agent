@@ -546,10 +546,10 @@ async def test_scheduler_captures_artifacts(deps) -> None:
     assert status == TaskStatus.COMPLETED
 
     artifacts = await state.list_artifacts(task.id)
-    assert len(artifacts) == 1
-    assert artifacts[0].name == "report.md"
-    assert artifacts[0].step_id == "s1"
-    assert artifacts[0].path.endswith("/report.md")
+    reports = [item for item in artifacts if item.name == "report.md"]
+    assert len(reports) == 1
+    assert reports[0].step_id == "s1"
+    assert reports[0].path.endswith("/report.md")
 
     replayed = []
     stream = bus.subscribe(task.id).__aiter__()

@@ -18,6 +18,7 @@ from spoon_agent.models.domain import (
     Task,
     TaskStatus,
 )
+from spoon_agent.orchestrator.brief import publish_task_brief
 from spoon_agent.state.base import EventBus, StateStore
 from spoon_agent.worker.runner import WorkerRunner
 from spoon_agent.worker.sandbox import SandboxReclaimer
@@ -94,29 +95,34 @@ class LinearTaskRunner:
         if await self._state.is_cancelled(task.id):
             step.status = StepStatus.SKIPPED
             task.status = TaskStatus.CANCELLED
-            await self._state.save_plan(plan)
-            await self._state.save_task(task)
-            await self._publish(task.id, "task.cancelled", {}, step_id=step.id)
-            await self._reclaim(task)
+            await self._close(task, plan, "task.cancelled", step_id=step.id)
             return
 
         if failed:
             step.status = StepStatus.FAILED
             step.error = error
             task.status = TaskStatus.FAILED
-            await self._state.save_plan(plan)
-            await self._state.save_task(task)
             await self._publish(
                 task.id, "step.failed", {"error": error}, step_id=step.id
             )
-            await self._publish(task.id, "task.failed", {"error": error})
-            await self._reclaim(task)
+            await self._close(task, plan, "task.failed", {"error": error})
             return
 
         step.status = StepStatus.COMPLETED
         task.status = TaskStatus.COMPLETED
+        await self._publish(task.id, "step.completed", {"title": step.title}, step_id=step.id)
+        await self._close(task, plan, "task.completed")
+
+    async def _close(
+        self,
+        task: Task,
+        plan: PlanGraph,
+        event_type: str,
+        payload: dict | None = None,
+        step_id: str | None = None,
+    ) -> None:
         await self._state.save_plan(plan)
         await self._state.save_task(task)
-        await self._publish(task.id, "step.completed", {"title": step.title}, step_id=step.id)
-        await self._publish(task.id, "task.completed", {})
+        await publish_task_brief(self._state, self._bus, task, plan)
+        await self._publish(task.id, event_type, payload or {}, step_id=step_id)
         await self._reclaim(task)

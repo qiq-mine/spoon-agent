@@ -15,6 +15,7 @@ from contextlib import suppress
 from typing import Any
 
 from spoon_agent.models.domain import Event, TaskStatus
+from spoon_agent.orchestrator.brief import publish_task_brief
 from spoon_agent.state.base import EventBus, StateStore
 
 VALID_ACTIONS = frozenset({"approve", "reject", "edit"})
@@ -57,6 +58,8 @@ class HitlCoordinator:
         if task is not None and task.status not in TERMINAL_STATUSES:
             task.status = TaskStatus.WAITING_HITL
             await self._state.save_task(task)
+            plan = await self._state.get_plan(task_id)
+            await publish_task_brief(self._state, self._bus, task, plan)
 
         await self._bus.publish(
             Event(task_id=task_id, step_id=step_id, event_type="hitl.requested", payload=data)

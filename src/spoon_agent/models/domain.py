@@ -43,6 +43,19 @@ class StepStatus(StrEnum):
     SKIPPED = "skipped"
 
 
+# One ceiling for both the scheduler (when it asks for a replan) and the planner
+# (when it refuses one). The count itself lives on the plan, not on either object.
+DEFAULT_MAX_REPLANS = 1
+
+# How long a running step may go without a worker event before the watchdog
+# treats it as stalled. Distinct from Step.timeout_seconds, which bounds the
+# whole step including productive work.
+DEFAULT_STALL_TIMEOUT_SECONDS = 120
+
+# Structured task brief written at a terminal or waiting-for-human status.
+BRIEF_MIME_TYPE = "application/vnd.spoon.brief+json"
+
+
 class Artifact(BaseModel):
     """Deliverable file or structured output produced by a step or task."""
 
@@ -66,10 +79,17 @@ class Step(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     status: StepStatus = StepStatus.PENDING
     timeout_seconds: int = 600
+    stall_timeout_seconds: int = DEFAULT_STALL_TIMEOUT_SECONDS
     max_retries: int = 1
     retry_count: int = 0
     result_summary: str = ""
     error: str | None = None
+    # When set, a failed review by this role (or by the verifier) rewinds this
+    # step locally instead of replanning the whole graph.
+    review_role: str | None = None
+    max_review_rounds: int = 2
+    review_round: int = 0
+    revision_notes: str = ""
 
 
 class PlanGraph(BaseModel):
@@ -122,6 +142,10 @@ class Task(BaseModel):
     workspace_dir: str | None = None
     status: TaskStatus = TaskStatus.PENDING
     metadata: dict[str, Any] = Field(default_factory=dict)
+    # External conversation key (issue, PR, IM thread). Follow-ups with the
+    # same key reuse the workspace instead of starting a new sandbox.
+    ticket_key: str | None = None
+    parent_task_id: str | None = None
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
 

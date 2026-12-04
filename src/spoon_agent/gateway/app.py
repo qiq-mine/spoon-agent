@@ -14,8 +14,10 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from spoon_agent import __version__
+from spoon_agent.config.profiles import configure_sandbox
 from spoon_agent.config.settings import Settings, build_bus, build_state, maybe_trace
-from spoon_agent.models.domain import Event, Task, TaskStatus
+from spoon_agent.gateway.triggers import InboundEvent, TriggerFilter
+from spoon_agent.models.domain import BRIEF_MIME_TYPE, Artifact, Event, Task, TaskStatus
 from spoon_agent.orchestrator.base import Planner, Verifier
 from spoon_agent.orchestrator.dag_scheduler import DAGScheduler
 from spoon_agent.orchestrator.hitl import VALID_ACTIONS, HitlCoordinator
@@ -39,6 +41,26 @@ class TaskCreate(BaseModel):
 
     goal: str = Field(min_length=1)
     scenario: str = "general"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    ticket_key: str | None = None
+
+
+class FollowupBody(BaseModel):
+    """A later question on an existing task or ticket."""
+
+    goal: str = Field(min_length=1)
+
+
+class TriggerBody(BaseModel):
+    """External event that may become a task after the rule filter."""
+
+    event_type: str
+    goal: str = Field(min_length=1)
+    scenario: str = "general"
+    ticket_key: str | None = None
+    authorized: bool = True
+    dedupe_key: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -69,9 +91,14 @@ def create_app(
     Injecting a planner enables multi-step DAG scheduling; without one the
     gateway falls back to the single-step linear runner.
     """
+    cfg = settings or Settings.from_env()
+    if db_path != DEFAULT_DB_PATH:
+        cfg = cfg.model_copy(update={"db_path": db_path})
+    configure_sandbox(image=cfg.sandbox_image, bootstrap_tools=cfg.sandbox_bootstrap_tools)
     owns_state = state is None
     owns_bus = bus is None
     runners: dict[str, asyncio.Task] = {}
+    triggers = TriggerFilter()
     execution_mode = "dag" if planner is not None else "linear"
     # Only DAGScheduler invokes the verifier; a verifier injected without a
     # planner would never run, so it must not be reported as active.
@@ -80,9 +107,6 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal state, bus
-        cfg = settings or Settings.from_env()
-        if db_path != DEFAULT_DB_PATH:
-            cfg = cfg.model_copy(update={"db_path": db_path})
         if state is None:
             state = await build_state(cfg)
         if bus is None:
@@ -101,6 +125,7 @@ def create_app(
         app.state.state = state
         app.state.bus = bus
         app.state.runners = runners
+        app.state.triggers = triggers
         # Only containers this gateway created are its to remove: an injected
         # worker (tests, or a backend that is not docker) owns its lifecycle.
         reclaimer = sandbox
@@ -158,7 +183,10 @@ def create_app(
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        # Wildcard CORS plus no authentication is host-reachable from any page.
+        # The workbench is same-origin through the Vite proxy; other origins
+        # must be listed in SPOON_CORS_ORIGINS. "*" is dropped.
+        allow_origins=list(cfg.cors_origins),
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -177,39 +205,148 @@ def create_app(
             "task_verification": task_verification,
         }
 
+    async def _fail_on_crash(task_id: str, exc: BaseException) -> None:
+        """Report a crashed runner, unless the task already reached a terminal
+        status: a second `task.failed` would show up as a duplicate failure."""
+        crashed = await state.get_task(task_id)
+        if crashed is None or crashed.status in TERMINAL_TASK_STATUSES:
+            return
+        crashed.status = TaskStatus.FAILED
+        await state.save_task(crashed)
+        await bus.publish(
+            _event(task_id, "task.failed", {"error": f"{type(exc).__name__}: {exc}"})
+        )
+
+    def _on_runner_done(runner_task: asyncio.Task, task_id: str) -> None:
+        # Cancelled runners must be dropped too, or the dict grows per task.
+        runners.pop(task_id, None)
+        if runner_task.cancelled():
+            return
+        exc = runner_task.exception()
+        if exc is not None:
+            asyncio.get_running_loop().create_task(_fail_on_crash(task_id, exc))
+
+    def _launch(task: Task) -> None:
+        runner_task = asyncio.create_task(app.state.runner.run(task))
+        runner_task.add_done_callback(lambda done, task_id=task.id: _on_runner_done(done, task_id))
+        runners[task.id] = runner_task
+
+    async def _reject_active_ticket(ticket_key: str | None) -> None:
+        if not ticket_key:
+            return
+        active = await state.get_active_task_by_ticket(ticket_key)
+        if active is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"ticket {ticket_key} already has active task {active.id}",
+            )
+
     @app.post("/api/tasks", status_code=201)
     async def create_task(body: TaskCreate) -> dict[str, Any]:
-        task = Task(goal=body.goal, scenario=body.scenario, metadata=body.metadata)
+        await _reject_active_ticket(body.ticket_key)
+        task = Task(
+            goal=body.goal,
+            scenario=body.scenario,
+            metadata=body.metadata,
+            ticket_key=body.ticket_key,
+        )
         await state.save_task(task)
         await bus.publish(
             _event(task.id, "task.created", {"goal": task.goal, "scenario": task.scenario})
         )
-
-        async def _fail_on_crash(task_id: str, exc: BaseException) -> None:
-            """Report a crashed runner, unless the task already reached a terminal
-            status: a second `task.failed` would show up as a duplicate failure."""
-            crashed = await state.get_task(task_id)
-            if crashed is None or crashed.status in TERMINAL_TASK_STATUSES:
-                return
-            crashed.status = TaskStatus.FAILED
-            await state.save_task(crashed)
-            await bus.publish(
-                _event(task_id, "task.failed", {"error": f"{type(exc).__name__}: {exc}"})
-            )
-
-        def _on_runner_done(runner_task: asyncio.Task, task_id: str = task.id) -> None:
-            # Cancelled runners must be dropped too, or the dict grows per task.
-            runners.pop(task_id, None)
-            if runner_task.cancelled():
-                return
-            exc = runner_task.exception()
-            if exc is not None:
-                asyncio.get_running_loop().create_task(_fail_on_crash(task_id, exc))
-
-        runner_task = asyncio.create_task(app.state.runner.run(task))
-        runner_task.add_done_callback(_on_runner_done)
-        runners[task.id] = runner_task
+        _launch(task)
         return json.loads(task.model_dump_json())
+
+    @app.post("/api/triggers")
+    async def ingest_trigger(body: TriggerBody) -> dict[str, Any]:
+        decision = triggers.evaluate(
+            InboundEvent(
+                event_type=body.event_type,
+                payload=body.payload,
+                authorized=body.authorized,
+                dedupe_key=body.dedupe_key,
+            )
+        )
+        if not decision.accept:
+            return {"accepted": False, "reason": decision.reason}
+        await _reject_active_ticket(body.ticket_key)
+        task = Task(
+            goal=body.goal,
+            scenario=body.scenario,
+            metadata=body.metadata,
+            ticket_key=body.ticket_key,
+        )
+        await state.save_task(task)
+        await bus.publish(
+            _event(task.id, "task.created", {"goal": task.goal, "scenario": task.scenario})
+        )
+        _launch(task)
+        return {
+            "accepted": True,
+            "reason": decision.reason,
+            "task": json.loads(task.model_dump_json()),
+        }
+
+    @app.post("/api/tasks/{task_id}/followup", status_code=201)
+    async def followup_task(task_id: str, body: FollowupBody) -> dict[str, Any]:
+        parent = await state.get_task(task_id)
+        if parent is None:
+            raise HTTPException(status_code=404, detail="task not found")
+        return await _start_followup(parent, body.goal)
+
+    @app.post("/api/tasks/by-ticket/{ticket_key}/followup", status_code=201)
+    async def followup_ticket(ticket_key: str, body: FollowupBody) -> dict[str, Any]:
+        parent = await state.get_active_task_by_ticket(ticket_key)
+        if parent is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"ticket {ticket_key} already has active task {parent.id}",
+            )
+        parent = await state.get_latest_task_by_ticket(ticket_key)
+        if parent is None:
+            raise HTTPException(status_code=404, detail="no task for that ticket")
+        return await _start_followup(parent, body.goal)
+
+    async def _start_followup(parent: Task, goal: str) -> dict[str, Any]:
+        if parent.status not in TERMINAL_TASK_STATUSES:
+            raise HTTPException(status_code=409, detail="task is still active")
+        artifacts = await state.list_artifacts(parent.id)
+        kept = [item for item in artifacts if item.mime_type != BRIEF_MIME_TYPE]
+        listing = ", ".join(f"{item.name} ({item.path})" for item in kept) or "(none)"
+        child = Task(
+            goal=f"Follow-up: {goal}\nParent goal: {parent.goal}\nExisting artifacts: {listing}",
+            scenario=parent.scenario,
+            workspace_dir=parent.workspace_dir,
+            ticket_key=parent.ticket_key,
+            parent_task_id=parent.id,
+            metadata=dict(parent.metadata),
+        )
+        await state.save_task(child)
+        for item in kept:
+            await state.save_artifact(
+                Artifact(
+                    task_id=child.id,
+                    name=item.name,
+                    path=item.path,
+                    mime_type=item.mime_type,
+                    summary=item.summary,
+                )
+            )
+        await bus.publish(
+            _event(
+                child.id,
+                "task.followup",
+                {"parent_task_id": parent.id, "ticket_key": child.ticket_key, "goal": goal},
+            )
+        )
+        _launch(child)
+        return json.loads(child.model_dump_json())
+
+    @app.get("/api/briefs")
+    async def list_briefs(
+        since: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        return await state.list_briefs(since=since, status=status)
 
     @app.get("/api/tasks")
     async def list_tasks() -> list[dict[str, Any]]:

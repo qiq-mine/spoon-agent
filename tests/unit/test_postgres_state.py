@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from spoon_agent.models.domain import PlanGraph, Step, StepStatus, Task
-from spoon_agent.state.postgres import _SCHEMA_STATEMENTS, PostgresStateStore
+from spoon_agent.state.postgres import _SCHEMA_STATEMENTS, PostgresStateStore, init_statements
 
 
 class FakeCursor:
@@ -90,8 +90,10 @@ async def test_init_applies_each_schema_statement_separately(
     await store.init()
 
     assert connects == [{"dsn": "postgres://test/db", "autocommit": True}]
-    assert len(conn.executed) == len(_SCHEMA_STATEMENTS)
-    assert all(sql.startswith("CREATE") for sql, _ in conn.executed)
+    assert len(conn.executed) == len(init_statements())
+    created = conn.executed[: len(_SCHEMA_STATEMENTS)]
+    assert all(sql.startswith("CREATE") for sql, _ in created)
+    assert conn.executed[len(_SCHEMA_STATEMENTS)][0].startswith("ALTER TABLE")
 
 
 def test_schema_statements_are_single_create_statements() -> None:
@@ -113,7 +115,7 @@ async def test_init_reapplies_the_schema_without_reconnecting(
     await store.init()
 
     assert len(connects) == 1
-    assert len(conn.executed) == 2 * len(_SCHEMA_STATEMENTS)
+    assert len(conn.executed) == 2 * len(init_statements())
 
 
 async def test_save_plan_writes_plan_and_steps_in_one_transaction(

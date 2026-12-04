@@ -8,7 +8,8 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel, Field, ValidationError
 
-from spoon_agent.models.domain import PlanGraph, Step, StepStatus, Task
+from spoon_agent.models.domain import DEFAULT_MAX_REPLANS, PlanGraph, Step, StepStatus, Task
+from spoon_agent.orchestrator.topologies import compile_topology
 
 
 class LLMClient(Protocol):
@@ -27,6 +28,8 @@ class PlannerStep(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     timeout_seconds: int = 600
     max_retries: int = 1
+    review_role: str | None = None
+    max_review_rounds: int = 2
 
 
 class PlannerOutput(BaseModel):
@@ -44,6 +47,8 @@ Available worker roles:
 - writer: report synthesis and artifact writing
 - coder: repository analysis, implementation, running builds/tests
 - verifier: independent test/lint verification
+- critic: read-only review of another step's deliverable
+- synthesizer: combine parallel analyses into one conclusion
 
 Task goal: {goal}
 Scenario: {scenario}
@@ -91,7 +96,11 @@ def _extract_json(text: str) -> dict[str, Any]:
 class LLMPlanner:
     """Planner implementation validating LLM output into an acyclic PlanGraph."""
 
-    def __init__(self, llm: LLMClient | Callable[[str], Awaitable[str]], max_replans: int = 2):
+    def __init__(
+        self,
+        llm: LLMClient | Callable[[str], Awaitable[str]],
+        max_replans: int = DEFAULT_MAX_REPLANS,
+    ):
         self._complete = llm.complete if hasattr(llm, "complete") else llm
         self._max_replans = max_replans
 
@@ -100,6 +109,10 @@ class LLMPlanner:
         return self._max_replans
 
     async def plan(self, task: Task) -> PlanGraph:
+        compiled = compile_topology(task)
+        if compiled is not None:
+            self._check_graph(compiled)
+            return compiled
         prompt = PLAN_PROMPT.format(goal=task.goal, scenario=task.scenario)
         raw = await self._complete(prompt)
         output = self._validate(raw)

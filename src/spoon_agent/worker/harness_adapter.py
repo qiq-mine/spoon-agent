@@ -24,6 +24,7 @@ from spoon_agent.config.profiles import (
     SandboxType,
     WorkerProfile,
     docker_backend_spec,
+    tools_disabled_for,
 )
 from spoon_agent.models.domain import Event, Step, Task
 from spoon_agent.state.base import StateStore
@@ -186,6 +187,12 @@ class HarnessWorkerAdapter:
                 }
             ]
             config["default_model"] = self._endpoint.model_ref
+        disabled = tools_disabled_for(profile)
+        if disabled:
+            # HarnessAgentConfig.tools_disabled is what ToolsFilterMiddleware
+            # strips before each model call. conversation_mode=ask (critic)
+            # additionally rejects any tool that is not on the read-only list.
+            config["tools_disabled"] = sorted(disabled)
         return config
 
     def build_request(

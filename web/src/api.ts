@@ -85,6 +85,7 @@ export const artifactContentUrl = (taskId: string, artifactId: string) =>
 // keeps this list equal to the set the backend publishes.
 const KNOWN_EVENT_TYPES = [
   'task.created', 'task.planning', 'task.started', 'task.verifying', 'task.replanning',
+  'task.followup',
   'task.completed', 'task.failed', 'task.cancelled', 'task.cancel_requested',
   'step.started', 'step.completed', 'step.failed', 'step.cancelled',
   'step.retrying', 'step.timeout', 'step.result',

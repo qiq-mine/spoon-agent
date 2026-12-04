@@ -162,7 +162,9 @@ async def test_artifact_list_and_content_with_traversal_guard(deps) -> None:
                 await state.save_artifact(a)
 
             listing = (await client.get(f"/api/tasks/{task_id}/artifacts")).json()
-            assert {a["id"] for a in listing} == {good.id, evil.id}
+            ids = {a["id"] for a in listing}
+            assert {good.id, evil.id} <= ids
+            assert any(a["name"] == "brief.json" for a in listing)
 
             ok = await client.get(f"/api/tasks/{task_id}/artifacts/{good.id}/content")
             assert ok.status_code == 200

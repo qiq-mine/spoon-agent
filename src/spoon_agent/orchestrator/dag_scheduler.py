@@ -10,6 +10,7 @@ from typing import Any
 
 from spoon_agent.config.profiles import DEFAULT_PROFILES, WorkerProfile
 from spoon_agent.models.domain import (
+    DEFAULT_MAX_REPLANS,
     Artifact,
     Event,
     PlanGraph,
@@ -19,8 +20,11 @@ from spoon_agent.models.domain import (
     TaskStatus,
 )
 from spoon_agent.orchestrator.base import Planner, Verifier
+from spoon_agent.orchestrator.brief import publish_task_brief
 from spoon_agent.orchestrator.planner import PlanningError
+from spoon_agent.orchestrator.topologies import apply_review_rounds
 from spoon_agent.orchestrator.verifier import clear_verification_failure, last_verification_failure
+from spoon_agent.orchestrator.watchdog import DEFAULT_LOOP_LIMIT, StepWatch, stall_reason
 from spoon_agent.state.base import EventBus, StateStore
 from spoon_agent.worker.runner import (
     HITL_RESOLVED_EVENT,
@@ -28,6 +32,16 @@ from spoon_agent.worker.runner import (
     WorkerRunner,
 )
 from spoon_agent.worker.sandbox import SandboxReclaimer
+
+# Downstream prompts get a short summary and artifact paths, not the file body.
+_CONTEXT_SUMMARY_CHARS = 500
+
+
+def _clip(text: str) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= _CONTEXT_SUMMARY_CHARS:
+        return cleaned
+    return cleaned[:_CONTEXT_SUMMARY_CHARS] + "…"
 
 
 def _verification_payload(fallback: str) -> dict[str, Any]:
@@ -63,8 +77,9 @@ class DAGScheduler:
         verifier: Verifier | None = None,
         profiles: dict[str, WorkerProfile] | None = None,
         max_concurrency: int = 4,
-        max_replans: int = 1,
+        max_replans: int = DEFAULT_MAX_REPLANS,
         sandbox: SandboxReclaimer | None = None,
+        loop_limit: int = DEFAULT_LOOP_LIMIT,
     ) -> None:
         self._state = state
         self._bus = bus
@@ -75,6 +90,8 @@ class DAGScheduler:
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._max_replans = max_replans
         self._sandbox = sandbox
+        self._loop_limit = loop_limit
+        self._usage: dict[str, dict[str, int]] = {}
 
     async def _publish(
         self, task_id: str, event_type: str, payload: dict[str, Any] | None = None,
@@ -156,6 +173,11 @@ class DAGScheduler:
                 # Before any retry bookkeeping: a cancelled step must not consume
                 # its retry budget or be dispatched again.
                 return await self._finish(task, plan, TaskStatus.CANCELLED, "task.cancelled")
+            if apply_review_rounds(plan):
+                # A failed review rewinds that pair only. It does not spend the
+                # task replan budget and it does not retry the failed step.
+                await self._state.save_plan(plan)
+                continue
             for step in ready:
                 if step.status == StepStatus.FAILED and step.retry_count < step.max_retries:
                     step.retry_count += 1
@@ -186,18 +208,34 @@ class DAGScheduler:
         error: str | None = None
         loop = asyncio.get_running_loop()
         stream = self._worker.run_step(task, step, profile, context=context)
+        watch = StepWatch(self._loop_limit)
+        flags = {"hitl": False, "stop": False}
+        activity = asyncio.Event()
+        stall_box: list[str] = []
+        stall_task = asyncio.create_task(
+            self._watch_stall(step, stream, flags, activity, stall_box)
+        )
         try:
             async with asyncio.timeout_at(loop.time() + step.timeout_seconds) as deadline:
                 async for event in stream:
+                    activity.set()
+                    looped = watch.observe(event)
+                    if looped:
+                        error = looped
+                        break
                     if event.event_type == HITL_WAITING_EVENT:
                         # A human deciding is not the step running: stop the clock
-                        # until the decision arrives, then re-arm it.
+                        # until the decision arrives, then re-arm it. Silence
+                        # during that wait is not a stall.
+                        flags["hitl"] = True
                         deadline.reschedule(None)
                         continue
                     if event.event_type == HITL_RESOLVED_EVENT:
+                        flags["hitl"] = False
                         deadline.reschedule(loop.time() + step.timeout_seconds)
                         continue
                     await self._bus.publish(event)
+                    self._note_usage(task.id, event)
                     if event.event_type == "worker.error":
                         error = str(event.payload.get("message", json.dumps(event.payload)))
                     payload = event.payload or {}
@@ -207,19 +245,27 @@ class DAGScheduler:
                             summaries.append(str(text))
                     await self._capture_artifacts(task, step, payload)
         except TimeoutError:
-            error = f"step timed out after {step.timeout_seconds}s"
-            await self._publish(task.id, "step.timeout", {"error": error}, step_id=step.id)
+            error = stall_box[0] if stall_box else f"step timed out after {step.timeout_seconds}s"
+            if not stall_box:
+                await self._publish(task.id, "step.timeout", {"error": error}, step_id=step.id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - surfaced as step.failed event
             error = f"{type(exc).__name__}: {exc}"
         finally:
+            flags["stop"] = True
+            activity.set()
+            stall_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await stall_task
             # Close the stream explicitly: that is what tells the worker to stop
             # the sandboxed agent, which a timeout alone does not do.
             aclose = getattr(stream, "aclose", None)
             if aclose is not None:
                 with suppress(Exception):
                     await aclose()
+        if error is None and stall_box:
+            error = stall_box[0]
 
         if await self._state.is_cancelled(task.id):
             # Whatever the worker managed to emit, the step did not finish on its
@@ -257,6 +303,40 @@ class DAGScheduler:
             task.id, "step.completed", {"title": step.title}, step_id=step.id
         )
 
+    async def _watch_stall(
+        self,
+        step: Step,
+        stream: Any,
+        flags: dict[str, bool],
+        activity: asyncio.Event,
+        stall_box: list[str],
+    ) -> None:
+        """Close a silent worker stream once the stall budget is spent."""
+        if step.stall_timeout_seconds <= 0:
+            return
+        while not flags["stop"]:
+            activity.clear()
+            try:
+                await asyncio.wait_for(activity.wait(), step.stall_timeout_seconds)
+            except TimeoutError:
+                if flags["hitl"] or flags["stop"] or stall_box:
+                    continue
+                stall_box.append(stall_reason(step.stall_timeout_seconds))
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    with suppress(Exception):
+                        await aclose()
+                return
+
+    def _note_usage(self, task_id: str, event: Event) -> None:
+        if event.event_type != "worker.usage":
+            return
+        bucket = self._usage.setdefault(task_id, {})
+        for key in ("input_tokens", "output_tokens", "total_tokens"):
+            value = event.payload.get(key)
+            if isinstance(value, int):
+                bucket[key] = bucket.get(key, 0) + value
+
     async def _capture_artifacts(self, task: Task, step: Step, payload: dict[str, Any]) -> None:
         """Persist artifacts declared in worker event payloads."""
         for spec in payload.get("artifacts") or []:
@@ -283,14 +363,21 @@ class DAGScheduler:
         by_id = {s.id: s for s in plan.steps}
         artifacts = await self._state.list_artifacts(task.id)
         parts: list[str] = []
+        if step.revision_notes:
+            parts.append(f"Reviewer notes:\n{_clip(step.revision_notes)}")
         for dep_id in step.depends_on:
             dep = by_id.get(dep_id)
             if dep is None:
                 continue
-            parts.append(f"[{dep.title}] summary: {dep.result_summary or '(none)'}")
+            parts.append(f"[{dep.title}] summary: {_clip(dep.result_summary) or '(none)'}")
             dep_artifacts = [a for a in artifacts if a.step_id == dep_id]
             if dep_artifacts:
-                listing = ", ".join(f"{a.name} ({a.path})" for a in dep_artifacts)
+                listing = ", ".join(
+                    f"{a.name} ({a.path}) {_clip(a.summary)}"
+                    if a.summary
+                    else f"{a.name} ({a.path})"
+                    for a in dep_artifacts
+                )
                 parts.append(f"[{dep.title}] artifacts: {listing}")
         return "\n".join(parts)
 
@@ -305,6 +392,9 @@ class DAGScheduler:
         task.status = status
         await self._state.save_plan(plan)
         await self._state.save_task(task)
+        await publish_task_brief(
+            self._state, self._bus, task, plan, usage=self._usage.get(task.id)
+        )
         await self._publish(task.id, event_type, payload or {})
         # Every terminal path funnels through here, so this is the one place
         # the task's container can be given back to the host.

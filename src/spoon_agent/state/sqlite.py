@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     scenario TEXT NOT NULL,
     data TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    ticket_key TEXT
 );
 CREATE TABLE IF NOT EXISTS plans (
     task_id TEXT PRIMARY KEY,
@@ -100,8 +101,18 @@ async def _open(db_path: str | Path) -> aiosqlite.Connection:
     await db.execute("PRAGMA journal_mode=WAL")
     await db.execute("PRAGMA busy_timeout=5000")
     await db.executescript(_SCHEMA)
+    await _ensure_ticket_column(db)
     await db.commit()
     return db
+
+
+async def _ensure_ticket_column(db: aiosqlite.Connection) -> None:
+    """Add the ticket index to databases created before that column existed."""
+    cursor = await db.execute("PRAGMA table_info(tasks)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    if "ticket_key" not in columns:
+        await db.execute("ALTER TABLE tasks ADD COLUMN ticket_key TEXT")
+    await db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_ticket ON tasks(ticket_key)")
 
 
 @asynccontextmanager
@@ -158,11 +169,13 @@ class SqliteStateStore:
             task.workspace_dir = str(workspace)
         task.updated_at = datetime.now(UTC)
         await self.db.execute(
-            """INSERT INTO tasks (id, status, goal, scenario, data, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO tasks (
+                   id, status, goal, scenario, data, created_at, updated_at, ticket_key
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  status=excluded.status, goal=excluded.goal, scenario=excluded.scenario,
-                 data=excluded.data, updated_at=excluded.updated_at""",
+                 data=excluded.data, updated_at=excluded.updated_at,
+                 ticket_key=excluded.ticket_key""",
             (
                 task.id,
                 str(task.status),
@@ -171,6 +184,7 @@ class SqliteStateStore:
                 task.model_dump_json(),
                 task.created_at.isoformat(),
                 task.updated_at.isoformat(),
+                task.ticket_key,
             ),
         )
         await self.db.commit()
@@ -184,6 +198,48 @@ class SqliteStateStore:
         cursor = await self.db.execute("SELECT data FROM tasks ORDER BY created_at DESC")
         rows = await cursor.fetchall()
         return [Task.model_validate_json(r["data"]) for r in rows]
+
+    async def get_active_task_by_ticket(self, ticket_key: str) -> Task | None:
+        cursor = await self.db.execute(
+            """SELECT data FROM tasks
+               WHERE ticket_key = ? AND status NOT IN ('completed', 'failed', 'cancelled')
+               ORDER BY updated_at DESC LIMIT 1""",
+            (ticket_key,),
+        )
+        row = await cursor.fetchone()
+        return Task.model_validate_json(row["data"]) if row else None
+
+    async def get_latest_task_by_ticket(self, ticket_key: str) -> Task | None:
+        cursor = await self.db.execute(
+            "SELECT data FROM tasks WHERE ticket_key = ? ORDER BY updated_at DESC LIMIT 1",
+            (ticket_key,),
+        )
+        row = await cursor.fetchone()
+        return Task.model_validate_json(row["data"]) if row else None
+
+    async def list_briefs(
+        self, *, since: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses = ["a.mime_type = ?"]
+        params: list[Any] = ["application/vnd.spoon.brief+json"]
+        if since:
+            clauses.append("a.created_at >= ?")
+            params.append(since)
+        if status:
+            clauses.append("t.status = ?")
+            params.append(status)
+        where = " AND ".join(clauses)
+        cursor = await self.db.execute(
+            f"""SELECT a.data AS artifact, t.status AS status
+                FROM artifacts a JOIN tasks t ON t.id = a.task_id
+                WHERE {where}
+                ORDER BY a.created_at DESC""",
+            params,
+        )
+        rows = await cursor.fetchall()
+        return [
+            {"status": row["status"], "artifact": json.loads(row["artifact"])} for row in rows
+        ]
 
     # -- plans & steps ---------------------------------------------------------
 

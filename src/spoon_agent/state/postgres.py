@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     scenario TEXT NOT NULL,
     data JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
+    updated_at TIMESTAMPTZ NOT NULL,
+    ticket_key TEXT
 );
 CREATE TABLE IF NOT EXISTS plans (
     task_id TEXT PRIMARY KEY,
@@ -66,6 +67,17 @@ CREATE INDEX IF NOT EXISTS idx_hitl_task ON hitl_requests(task_id);
 # no-op on restart.
 _SCHEMA_STATEMENTS = tuple(s.strip() for s in _SCHEMA.split(";") if s.strip())
 
+# Applied after the CREATE statements so a database from before ticket_key
+# gains the column before the index that names it.
+_MIGRATIONS = (
+    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ticket_key TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_ticket ON tasks(ticket_key)",
+)
+
+
+def init_statements() -> tuple[str, ...]:
+    return _SCHEMA_STATEMENTS + _MIGRATIONS
+
 
 def _decode_json(value: Any) -> Any:
     """psycopg hands back JSONB as a dict; a text column arrives as a str."""
@@ -91,7 +103,7 @@ class PostgresStateStore:
             import psycopg  # noqa: PLC0415
 
             self._conn = await psycopg.AsyncConnection.connect(self._dsn, autocommit=True)
-        for statement in _SCHEMA_STATEMENTS:
+        for statement in init_statements():
             await self._conn.execute(statement)
 
     async def aclose(self) -> None:
@@ -112,14 +124,16 @@ class PostgresStateStore:
             task.workspace_dir = str(workspace)
         task.updated_at = _utcnow()
         await self.conn.execute(
-            """INSERT INTO tasks (id, status, goal, scenario, data, created_at, updated_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """INSERT INTO tasks (
+                   id, status, goal, scenario, data, created_at, updated_at, ticket_key
+               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (id) DO UPDATE SET
                  status = EXCLUDED.status, goal = EXCLUDED.goal, scenario = EXCLUDED.scenario,
-                 data = EXCLUDED.data, updated_at = EXCLUDED.updated_at""",
+                 data = EXCLUDED.data, updated_at = EXCLUDED.updated_at,
+                 ticket_key = EXCLUDED.ticket_key""",
             (
                 task.id, str(task.status), task.goal, task.scenario,
-                task.model_dump_json(), task.created_at, task.updated_at,
+                task.model_dump_json(), task.created_at, task.updated_at, task.ticket_key,
             ),
         )
 
@@ -132,6 +146,47 @@ class PostgresStateStore:
         cursor = await self.conn.execute("SELECT data FROM tasks ORDER BY created_at DESC")
         rows = await cursor.fetchall()
         return [Task.model_validate(_decode_json(r[0])) for r in rows]
+
+    async def get_active_task_by_ticket(self, ticket_key: str) -> Task | None:
+        cursor = await self.conn.execute(
+            """SELECT data FROM tasks
+               WHERE ticket_key = %s AND status NOT IN ('completed', 'failed', 'cancelled')
+               ORDER BY updated_at DESC LIMIT 1""",
+            (ticket_key,),
+        )
+        row = await cursor.fetchone()
+        return Task.model_validate(_decode_json(row[0])) if row else None
+
+    async def get_latest_task_by_ticket(self, ticket_key: str) -> Task | None:
+        cursor = await self.conn.execute(
+            """SELECT data FROM tasks WHERE ticket_key = %s
+               ORDER BY updated_at DESC LIMIT 1""",
+            (ticket_key,),
+        )
+        row = await cursor.fetchone()
+        return Task.model_validate(_decode_json(row[0])) if row else None
+
+    async def list_briefs(
+        self, *, since: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        clauses = ["a.mime_type = %s"]
+        params: list[Any] = ["application/vnd.spoon.brief+json"]
+        if since:
+            clauses.append("a.created_at >= %s")
+            params.append(since)
+        if status:
+            clauses.append("t.status = %s")
+            params.append(status)
+        where = " AND ".join(clauses)
+        cursor = await self.conn.execute(
+            f"""SELECT a.data, t.status
+                FROM artifacts a JOIN tasks t ON t.id = a.task_id
+                WHERE {where}
+                ORDER BY a.created_at DESC""",
+            params,
+        )
+        rows = await cursor.fetchall()
+        return [{"status": row[1], "artifact": _decode_json(row[0])} for row in rows]
 
     async def save_plan(self, plan: PlanGraph) -> None:
         # One transaction: the connection is autocommit, so without it a failure
