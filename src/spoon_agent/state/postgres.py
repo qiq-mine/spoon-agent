@@ -61,6 +61,11 @@ CREATE TABLE IF NOT EXISTS hitl_requests (
 CREATE INDEX IF NOT EXISTS idx_hitl_task ON hitl_requests(task_id);
 """
 
+# psycopg's execute() accepts a single statement only, so the schema is applied
+# one statement at a time; every statement is IF NOT EXISTS, making init() a
+# no-op on restart.
+_SCHEMA_STATEMENTS = tuple(s.strip() for s in _SCHEMA.split(";") if s.strip())
+
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
@@ -81,7 +86,8 @@ class PostgresStateStore:
             import psycopg  # noqa: PLC0415
 
             self._conn = await psycopg.AsyncConnection.connect(self._dsn, autocommit=True)
-            await self._conn.execute(_SCHEMA)
+        for statement in _SCHEMA_STATEMENTS:
+            await self._conn.execute(statement)
 
     async def aclose(self) -> None:
         if self._conn is not None:
@@ -123,23 +129,27 @@ class PostgresStateStore:
         return [Task.model_validate(r[0] if isinstance(r[0], dict) else json.loads(r[0])) for r in rows]
 
     async def save_plan(self, plan: PlanGraph) -> None:
-        await self.conn.execute(
-            """INSERT INTO plans (task_id, version, data) VALUES (%s, %s, %s)
-               ON CONFLICT (task_id) DO UPDATE SET version = EXCLUDED.version, data = EXCLUDED.data""",
-            (plan.task_id, plan.version, plan.model_dump_json()),
-        )
-        for step in plan.steps:
+        # One transaction: the connection is autocommit, so without it a failure
+        # between the plan row and the step rows would leave half a plan behind.
+        async with self.conn.transaction():
             await self.conn.execute(
-                """INSERT INTO steps (task_id, step_id, status, depends_on, data)
-                   VALUES (%s, %s, %s, %s, %s)
-                   ON CONFLICT (task_id, step_id) DO UPDATE SET
-                     status = EXCLUDED.status, depends_on = EXCLUDED.depends_on,
-                     data = EXCLUDED.data""",
-                (
-                    plan.task_id, step.id, str(step.status),
-                    json.dumps(step.depends_on), step.model_dump_json(),
-                ),
+                """INSERT INTO plans (task_id, version, data) VALUES (%s, %s, %s)
+                   ON CONFLICT (task_id) DO UPDATE SET
+                     version = EXCLUDED.version, data = EXCLUDED.data""",
+                (plan.task_id, plan.version, plan.model_dump_json()),
             )
+            for step in plan.steps:
+                await self.conn.execute(
+                    """INSERT INTO steps (task_id, step_id, status, depends_on, data)
+                       VALUES (%s, %s, %s, %s, %s)
+                       ON CONFLICT (task_id, step_id) DO UPDATE SET
+                         status = EXCLUDED.status, depends_on = EXCLUDED.depends_on,
+                         data = EXCLUDED.data""",
+                    (
+                        plan.task_id, step.id, str(step.status),
+                        json.dumps(step.depends_on), step.model_dump_json(),
+                    ),
+                )
 
     async def get_plan(self, task_id: str) -> PlanGraph | None:
         cursor = await self.conn.execute("SELECT data FROM plans WHERE task_id = %s", (task_id,))
