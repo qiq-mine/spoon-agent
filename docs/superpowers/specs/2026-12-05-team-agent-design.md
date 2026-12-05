@@ -32,7 +32,7 @@ spoon-agent 做成面向企业团队的共享 Agent 平台。人和 Agent 在同
 
 界面按 LobeHub 的信息架构和视觉风格来写，代码是本仓库自己的页面。
 
-第一波要把主要系统页面做成能点进去的同款壳：可收起侧栏、对话、助手资料、工作区首页、工作区设置、个人设置。发现、知识库、记忆，以及设置里的用量、审计等入口可以点进去，先显示空状态。
+第一波要把主要系统页面做成能点进去的同款壳：可收起侧栏、对话、助手资料、工作区首页、工作区设置、个人设置。发现、知识库、记忆，以及设置里的用量、审计等入口可以点进去，先显示空状态。空状态里明确写「第一波未开放」，不放假数据，也不放能点但没有反应的按钮，免得被当成已经做好的功能。
 
 功能只打通登录会话、能停止的对话、工作区与共享 Agent，以及设置里的通用、成员和个人资料。
 
@@ -85,8 +85,10 @@ Go 服务按「Agent + 用户」分配并记录 `HarnessDir`。同一个成员�
 - 语言：Go 1.23 或以上。模块路径 `github.com/qiq-mine/spoon-agent`。
 - HTTP：标准库 `net/http` 与 `chi`。
 - 数据：PostgreSQL 16，驱动 `pgx/v5`，查询用 `sqlc`，迁移用 `golang-migrate`。
-- 前端：React 19，Vite，`@lobehub/ui` 的 6.x。具体版本在脚手架 PR 的锁文件里钉死。不引入 antd。
-- 本地编排：Docker Compose 同时启动 Postgres、Go 服务、nano-harness、前端开发服务。nano-harness 的镜像或安装来自内部来源，不写进本仓库的发布物。
+- 前端：React 19，Vite，`@lobehub/ui` 的 6.x。具体版本在脚手架 PR 的锁文件里钉死。主框架从 `@lobehub/ui/dashboard` 引入，聊天组件从 `@lobehub/ui/chat` 引入。不引入 antd，包括间接依赖：脚手架 PR 要用锁文件证明依赖树里没有 `antd`。
+- 本地编排：Docker Compose 启动 Postgres、Go 服务、前端开发服务。nano-harness 放在单独的 compose profile 里，只在本机实机验收时打开。它的镜像或安装来自内部来源，不写进本仓库的发布物。
+- CI：本仓库是公开仓库，CI 拉不到内部的 nano-harness，只用假下游。需要数据库的测试在 CI 里用 Postgres service 容器。
+- 登录安全：密码用 argon2id 哈希。会话 cookie 设 `HttpOnly`、`SameSite=Lax`，走 HTTPS 时加 `Secure`。所有写接口校验 `Origin` 头，不是本站来源就拒绝，用来防 CSRF。
 - 配置：环境变量。Go 服务通过 `NANO_HARNESS_BASE_URL` 找到内核。不把第三方模型密钥写进前端。
 
 选 Go 而不是 Rust，是为了在还要试方向时保持第一刀的速度。选 Go 而不是 TypeScript，是为了让控制面和界面分开。选 Go 而不是 Python，是为了避免再写成另一套 AoWork。这些选择只作用于 `apps/server`。
@@ -113,6 +115,7 @@ Go 服务按「Agent + 用户」分配并记录 `HarnessDir`。同一个成员�
 - 频道里 @ Agent 派活，并在话题中跟进。这是更接近 LobeHub 的交互，单独做。
 - SSO、组织级审计、用量、多团队强隔离、对外多租户。
 - 把 HITL 审批卡接到 LobeUI。第一波只保证停止键有效。nano-harness 的 HITL 默认关闭，保持不变，直到单独做这一项。
+- 把写回浏览器的流改成本仓库自己的事件格式。第一波原样转发 OpenAI 兼容 chunk，前端和这个格式绑在一起，`stream_events` 里的工具事件也没有传到前端。做 HITL 审批卡前先做这一项。
 - 是否让共享 Agent 使用同一份记忆。
 
 ## 决策依据
