@@ -73,7 +73,9 @@ export function themeCss(): string {
 
     .lobe-dashboard-console-shell__main {
       min-width: 0;
-      background: var(--spoon-page-background);
+      display: flex;
+      flex-direction: column;
+      background: #ffffff;
     }
 
     .lobe-dashboard-console-shell__workspace {
@@ -89,9 +91,35 @@ export function themeCss(): string {
 
     .spoon-canvas {
       box-sizing: border-box;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
       min-width: 0;
+      min-height: 100%;
       max-width: 100%;
       overflow-wrap: anywhere;
+    }
+
+    .spoon-canvas-stage {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 0;
+      min-height: 240px;
+      padding-block: var(--spoon-canvas-block-gap);
+    }
+
+    .spoon-canvas-stage .lobe-empty {
+      width: min(100%, 28rem);
+      max-width: 100%;
+      font-family: var(--spoon-font-family);
+    }
+
+    .spoon-canvas-stage .lobe-empty__title,
+    .spoon-canvas-stage .lobe-empty__description {
+      font-family: var(--spoon-font-family);
+      line-height: var(--spoon-line-height);
     }
 
     .spoon-canvas .lobe-dashboard-page-header__title,
@@ -114,21 +142,8 @@ export function themeCss(): string {
       font-family: var(--spoon-font-family);
       font-size: var(--spoon-font-size-body);
       line-height: var(--spoon-line-height);
-      color: var(--spoon-accent);
-      font-weight: 600;
-    }
-
-    .spoon-panel {
-      box-sizing: border-box;
-      max-width: 100%;
-      border: 1px solid var(--spoon-border);
-      border-left: 3px solid var(--spoon-accent);
-      background: #ffffff;
-    }
-
-    .spoon-panel .lobe-dashboard-surface__body,
-    .spoon-panel .lobe-dashboard-surface__header {
-      padding: var(--spoon-shell-padding);
+      color: var(--spoon-text-secondary);
+      font-weight: 400;
     }
 
     .spoon-field {

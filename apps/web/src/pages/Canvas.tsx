@@ -1,5 +1,6 @@
-import { Flexbox } from "@lobehub/ui";
-import { PageHeader, Surface } from "@lobehub/ui/dashboard";
+import { Empty, Flexbox } from "@lobehub/ui";
+import { PageHeader } from "@lobehub/ui/dashboard";
+import type { LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { tokens } from "../theme";
 
@@ -16,7 +17,9 @@ export function Canvas({
     <Flexbox
       className="spoon-canvas"
       direction="vertical"
+      flex={1}
       gap={tokens.canvasBlockGap}
+      height="100%"
       padding={tokens.shellPadding}
     >
       <PageHeader description={description} title={title} />
@@ -25,16 +28,35 @@ export function Canvas({
   );
 }
 
-export function HonestPanel({
+export function CanvasEmpty({
   title,
-  children,
+  description,
+  icon,
 }: {
   title?: string;
-  children?: ReactNode;
+  description: string;
+  icon: LucideIcon;
 }) {
   return (
-    <Surface className="spoon-panel" padded title={title}>
-      {children ? <div className="spoon-copy">{children}</div> : null}
-    </Surface>
+    <Flexbox align="center" className="spoon-canvas-stage" flex={1} justify="center">
+      <Empty
+        align="center"
+        description={description}
+        descriptionProps={{
+          fontSize: tokens.fontSizeBody,
+          lineHeight: tokens.lineHeight,
+          style: { color: tokens.textSecondary, fontFamily: tokens.fontFamily },
+        }}
+        icon={icon}
+        iconColor={tokens.textSecondary}
+        title={title}
+        titleProps={{
+          fontSize: tokens.fontSizeBody,
+          lineHeight: tokens.lineHeight,
+          style: { color: tokens.textPrimary, fontFamily: tokens.fontFamily },
+          weight: "bold",
+        }}
+      />
+    </Flexbox>
   );
 }

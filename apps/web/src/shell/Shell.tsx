@@ -69,7 +69,7 @@ export function Shell({ children }: { children: ReactNode }) {
       footer={
         <ConsoleNav
           className="spoon-nav"
-          defaultExpanded="all"
+          defaultExpanded="active"
           groups={[moreGroup]}
           label={copy.nav.more}
           pathname={pathname}

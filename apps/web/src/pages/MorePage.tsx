@@ -1,14 +1,16 @@
+import { Brain, ChartColumn, Compass, Library, ScrollText } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { Navigate, useParams } from "react-router";
 import { copy } from "../copy";
-import { Canvas, HonestPanel } from "./Canvas";
+import { Canvas, CanvasEmpty } from "./Canvas";
 
 const sections = {
-  discover: copy.more.discover,
-  knowledge: copy.more.knowledge,
-  memory: copy.more.memory,
-  usage: copy.more.usage,
-  audit: copy.more.audit,
-} as const;
+  discover: { icon: Compass, label: copy.more.discover },
+  knowledge: { icon: Library, label: copy.more.knowledge },
+  memory: { icon: Brain, label: copy.more.memory },
+  usage: { icon: ChartColumn, label: copy.more.usage },
+  audit: { icon: ScrollText, label: copy.more.audit },
+} as const satisfies Record<string, { icon: LucideIcon; label: string }>;
 
 type SectionId = keyof typeof sections;
 
@@ -22,11 +24,10 @@ export function MorePage() {
     return <Navigate replace to="/more/discover" />;
   }
 
+  const current = sections[section];
   return (
     <Canvas title={copy.wave1.title}>
-      <HonestPanel title={sections[section]}>
-        <p style={{ margin: 0 }}>{copy.wave1.body}</p>
-      </HonestPanel>
+      <CanvasEmpty description={copy.wave1.body} icon={current.icon} title={current.label} />
     </Canvas>
   );
 }

@@ -38,6 +38,8 @@ export const copy = {
   agent: {
     emptyTitle: "还没有可显示的智能体",
     emptyBody: "种子智能体会在后续步骤出现在这里。本页不是对话。",
+    detailTitle: "智能体详情",
+    detailBody: "名称、发布状态和共享标记会在后续步骤出现在这里。本页不是对话。",
   },
   conversation: {
     emptyTitle: "还没有对话",

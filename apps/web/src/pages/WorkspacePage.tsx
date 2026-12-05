@@ -1,8 +1,11 @@
+import { LayoutDashboard } from "lucide-react";
 import { copy } from "../copy";
-import { Canvas } from "./Canvas";
+import { Canvas, CanvasEmpty } from "./Canvas";
 
 export function WorkspacePage() {
   return (
-    <Canvas description={copy.workspace.homePending} title={copy.nav.workspace} />
+    <Canvas title={copy.nav.workspace}>
+      <CanvasEmpty description={copy.workspace.homePending} icon={LayoutDashboard} />
+    </Canvas>
   );
 }

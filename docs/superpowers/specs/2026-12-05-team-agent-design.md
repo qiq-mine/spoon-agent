@@ -136,6 +136,8 @@ PR-1 先把四块主画布和「更多」空状态页搭出来。对话发送要
 | agent.startChat | 开始对话 |
 | agent.empty.title | 还没有可显示的智能体 |
 | agent.empty.body | 种子智能体会在后续步骤出现在这里。本页不是对话。 |
+| agent.detail.title | 智能体详情 |
+| agent.detail.body | 名称、发布状态和共享标记会在后续步骤出现在这里。本页不是对话。 |
 | conversation.empty.title | 还没有对话 |
 | conversation.empty.body | 从「智能体」进入后再开始。这里不放示例消息。 |
 | conversation.composerReady.title | 开始对话 |
