@@ -2,7 +2,7 @@
 
 面向企业团队的共享 Agent 平台。人和 Agent 在同一个团队工作区里协作。
 
-界面用 LobeUI 重新设计。控制面用 Go 编写。对话和执行交给独立部署的 nano-harness。本仓库不包含 nano-harness 的源码。
+界面按 LobeHub 的风格用 LobeUI 自己写，不搬 LobeHub 源码。控制面用 Go 编写。对话和执行交给独立部署的 nano-harness。本仓库不包含 nano-harness 的源码。
 
 旧的实现完整保留在 [`prototype`](https://github.com/qiq-mine/spoon-agent/tree/prototype) 分支。`main` 从重写基线重新开始。
 
