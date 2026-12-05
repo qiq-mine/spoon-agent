@@ -1,3 +1,5 @@
+> 本文只说明个人日常开发流程，不再是 spoon-agent 的产品目标。产品方案见 [superpowers/specs/2026-12-05-team-agent-design.md](superpowers/specs/2026-12-05-team-agent-design.md)。
+
 # spoon-agent 开发流水线方案
 
 - 日期：2026-12-04
