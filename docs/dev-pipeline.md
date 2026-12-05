@@ -1,4 +1,6 @@
-> 本文只说明个人日常开发流程，不再是 spoon-agent 的产品目标。产品方案见 [superpowers/specs/2026-12-05-team-agent-design.md](superpowers/specs/2026-12-05-team-agent-design.md)。
+> 本文只说明个人日常开发流程，不再是 spoon-agent 的产品目标。产品方案见 [superpowers/specs/2026-12-05-team-agent-design.md](superpowers/specs/2026-12-05-team-agent-design.md)，第一波编码按 [superpowers/plans/2026-12-05-team-agent.md](superpowers/plans/2026-12-05-team-agent.md)。
+>
+> `prototype` 分支上的旧工作台已冻结。不要按下文第 4 节和第 8 节把旧工作台或旧 `web/` 迁回 `main`。下文保留作当时的流程备忘。
 
 # spoon-agent 开发流水线方案
 
