@@ -94,6 +94,12 @@ PR-1 先把四块主画布和「更多」空状态页搭出来。对话发送要
 | 键 | 文案 |
 |---|---|
 | shell.title | spoon-agent |
+| shell.primaryNav | 主导航 |
+| shell.collapse | 收起侧栏 |
+| shell.expand | 展开侧栏 |
+| shell.openNav | 打开导航 |
+| shell.closeNav | 关闭导航 |
+| shell.skip | 跳到主内容 |
 | auth.email | 邮箱 |
 | auth.password | 密码 |
 | auth.login | 登录 |

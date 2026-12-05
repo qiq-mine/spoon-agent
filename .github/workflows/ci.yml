@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: apps/server/go.sum
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test server
+        working-directory: apps/server
+        run: go test ./...
+
+      - name: Build server
+        working-directory: apps/server
+        run: go build -o /dev/null ./cmd/server
+
+      - name: Build web
+        run: pnpm build:web
+
+      - name: Fail if antd is in the frontend dependency tree
+        run: |
+          set +e
+          output=$(pnpm why antd -r 2>&1)
+          printf '%s\n' "$output"
+          if printf '%s\n' "$output" | grep -E 'antd@' >/dev/null; then
+            echo "antd is present in the frontend dependency tree"
+            exit 1
+          fi
+          exit 0
