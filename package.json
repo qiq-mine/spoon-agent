@@ -1,0 +1,9 @@
+{
+  "name": "spoon-agent",
+  "private": true,
+  "packageManager": "pnpm@10.33.4",
+  "scripts": {
+    "dev:web": "pnpm --filter @spoon-agent/web dev",
+    "build:web": "pnpm --filter @spoon-agent/web build"
+  }
+}
