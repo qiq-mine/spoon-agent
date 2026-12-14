@@ -1,0 +1,33 @@
+# 本地同时启动 Go 服务和前端。这一版不包含数据库。
+# 在仓库根目录执行：docker compose -f deploy/compose.yml up
+services:
+  server:
+    image: golang:1.23-bookworm
+    working_dir: /src/apps/server
+    volumes:
+      - ..:/src
+    environment:
+      PORT: "8080"
+    command: ["go", "run", "./cmd/server"]
+    ports:
+      - "8080:8080"
+
+  web:
+    image: node:22-bookworm
+    working_dir: /src
+    volumes:
+      - ..:/src
+      - web_modules:/src/node_modules
+      - web_app_modules:/src/apps/web/node_modules
+    command:
+      - sh
+      - -c
+      - corepack enable && corepack prepare pnpm@10.33.4 --activate && pnpm install --frozen-lockfile && pnpm dev:web
+    ports:
+      - "5173:5173"
+    depends_on:
+      - server
+
+volumes:
+  web_modules:
+  web_app_modules:
