@@ -1,0 +1,37 @@
+{
+  "published": true,
+  "label": {
+    "zh": "知识助理",
+    "en": "Knowledge assistant"
+  },
+  "description": {
+    "zh": "把材料写成一种类型的文档，或把系统运转整理成可核对的说明。",
+    "en": "Turns source material into one kind of document, or a checkable account of how a system works."
+  },
+  "scene": "knowledge",
+  "subScene": "documentation",
+  "avatar": "avatar.png",
+  "skillSlugs": [
+    "technical-writing",
+    "unslop",
+    "creating-architecture-web-explainers"
+  ],
+  "featured": true,
+  "taskExamples": {
+    "zh": [
+      "把下面的材料整理成一篇操作指南",
+      "按参考文档的写法，列出这个模块的接口和限制",
+      "把这套系统的调用过程做成一份可讲解的架构说明"
+    ],
+    "en": [
+      "Turn the notes below into a how-to",
+      "Write a reference for this module's interface and limits",
+      "Explain this system's call flow so someone can follow it"
+    ]
+  },
+  "quickPrompts": [
+    "把下面的材料整理成一篇操作指南",
+    "按参考文档的写法，列出这个模块的接口和限制",
+    "把这套系统的调用过程做成一份可讲解的架构说明"
+  ]
+}

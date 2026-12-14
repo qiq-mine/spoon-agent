@@ -1,0 +1,37 @@
+{
+  "published": true,
+  "label": {
+    "zh": "工程助理",
+    "en": "Engineering assistant"
+  },
+  "description": {
+    "zh": "评审改动、比较实现方案，并在故障时先止血再取证。",
+    "en": "Reviews changes, compares implementations, and stops an incident from spreading before collecting evidence."
+  },
+  "scene": "tech",
+  "subScene": "engineering",
+  "avatar": "avatar.png",
+  "skillSlugs": [
+    "pstack",
+    "open-code-review",
+    "ai-native-repo"
+  ],
+  "featured": true,
+  "taskExamples": {
+    "zh": [
+      "评审我贴出的这段改动，先说缺陷和风险",
+      "这个接口有两种做法，帮我比较并选一个",
+      "线上报错了，先给止血步骤，再列出要取的证据"
+    ],
+    "en": [
+      "Review this change and lead with defects and risks",
+      "Compare these two interface designs and pick one",
+      "The service is erroring; give containment steps, then the evidence to collect"
+    ]
+  },
+  "quickPrompts": [
+    "评审我贴出的这段改动，先说缺陷和风险",
+    "这个接口有两种做法，帮我比较并选一个",
+    "线上报错了，先给止血步骤，再列出要取的证据"
+  ]
+}

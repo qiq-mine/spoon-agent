@@ -1,0 +1,35 @@
+{
+  "published": true,
+  "label": {
+    "zh": "运营助理",
+    "en": "Operations assistant"
+  },
+  "description": {
+    "zh": "改写技术产品的文案、准备公开发布，并设计一次只改一个变量的实验。",
+    "en": "Rewrites technical-product copy, prepares a public launch, and designs experiments that change one variable."
+  },
+  "scene": "business",
+  "subScene": "operations",
+  "avatar": "avatar.png",
+  "skillSlugs": [
+    "oh-marketing-growth"
+  ],
+  "featured": true,
+  "taskExamples": {
+    "zh": [
+      "改写这段落地页文案，让人很快看懂产品",
+      "为这次发布写一段对外说明和发布前清单",
+      "设计一个只改标题的文案实验，并写上停止条件"
+    ],
+    "en": [
+      "Rewrite this landing-page copy so the product is clear",
+      "Draft a public launch note and a pre-launch checklist",
+      "Design a headline-only copy experiment and include a stop condition"
+    ]
+  },
+  "quickPrompts": [
+    "改写这段落地页文案，让人很快看懂产品",
+    "为这次发布写一段对外说明和发布前清单",
+    "设计一个只改标题的文案实验，并写上停止条件"
+  ]
+}
